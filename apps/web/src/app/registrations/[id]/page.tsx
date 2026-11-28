@@ -15,6 +15,16 @@ import { trackPixelCustomEvent, trackPixelEvent } from '@/lib/metaPixel';
 import { ErrorState, ScreenSkeleton } from '@/components/ScreenState';
 import HoldBanner from '@/components/guest-hold/HoldBanner';
 import ReservationEndState from '@/components/guest-hold/ReservationEndState';
+import { claimGuestOrder } from '@/lib/guestOrderClaim';
+import { readApiFailure } from '@/lib/guestHold';
+import { useAuthStore } from '@/store/auth.store';
+
+/** Fields of the order this page reads beyond the shared Registration type. */
+type OrderView = Registration & {
+  attendeesCompletedAt?: string | null;
+  latePaymentAllowed?: boolean;
+  tierId?: string | null;
+};
 
 const STATUS_LABELS: Record<RegistrationStatus, string> = {
   pending_payment: 'Waiting for Payment',
@@ -38,23 +48,49 @@ export default function RegistrationDetailPage() {
   const { id } = useParams<{ id: string }>();
   const router = useRouter();
   const queryClient = useQueryClient();
-  const [reg, setReg] = useState<Registration | null>(null);
+  const [reg, setReg] = useState<OrderView | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
+  // The order exists for someone else (or under another email): not a "not found" dead end.
+  const [notOnAccount, setNotOnAccount] = useState(false);
+  const signedInEmail = useAuthStore((state) => state.user?.email ?? null);
+  const logout = useAuthStore((state) => state.logout);
   const [cancelling, setCancelling] = useState(false);
   const [profileNudgeDismissed, setProfileNudgeDismissed] = useState(false);
   const [profileIncomplete, setProfileIncomplete] = useState(false);
   const [holdExpired, setHoldExpired] = useState(false);
 
   const fetchReg = useCallback(async () => {
-    try {
+    const read = async () => {
       const res = await api.get(`/registrations/${id}`);
       const body = res.data;
-      const next = (body?.data ?? body) as Registration;
+      return (body?.data ?? body) as OrderView;
+    };
+    try {
+      const next = await read();
       setReg(next);
+      setError(null);
+      setNotOnAccount(false);
       return next;
-    } catch {
-      setError('Registration not found.');
+    } catch (err) {
+      if (readApiFailure(err).status === 404) {
+        // A guest order made with this account's email (for example from a rejection email) is
+        // attached to the account first, then read again.
+        if (await claimGuestOrder(id)) {
+          try {
+            const next = await read();
+            setReg(next);
+            setError(null);
+            setNotOnAccount(false);
+            return next;
+          } catch {
+            // fall through
+          }
+        }
+        setNotOnAccount(true);
+        return null;
+      }
+      setError('We could not load your order. Check your connection and try again.');
       return null;
     } finally {
       setLoading(false);
@@ -176,9 +212,60 @@ export default function RegistrationDetailPage() {
     );
   }
 
+  if (notOnAccount) {
+    return (
+      <main className="min-h-screen bg-gray-50 py-10 flex items-center justify-center">
+        <div className="w-full max-w-lg px-4">
+          <section className="rounded-2xl border border-amber-200 bg-white p-6 text-left" data-testid="order-not-on-account">
+            <h1 className="text-xl font-bold text-gray-900">This order isn&apos;t on the account you&apos;re signed in with</h1>
+            <div className="mt-3 space-y-3 text-base leading-relaxed text-gray-700">
+              {signedInEmail && (
+                <p>
+                  You&apos;re signed in as <strong className="break-all">{signedInEmail}</strong>.
+                </p>
+              )}
+              <p>
+                If you placed this order with a different email, sign in with that email instead. Your order will appear
+                as soon as you do.
+              </p>
+              <p>
+                <strong>Still stuck?</strong> Message the event organizer with your reference number and your payment
+                receipt. They can send you a link to open your order. Please don&apos;t pay again.
+              </p>
+            </div>
+            <div className="mt-5 flex flex-col gap-2 sm:flex-row">
+              <button
+                type="button"
+                data-testid="sign-in-other-email"
+                onClick={() => {
+                  logout();
+                  router.push(`/auth/login?redirect=${encodeURIComponent(`/registrations/${id}`)}`);
+                }}
+                className="axon-pill min-h-[44px] bg-primary text-xs text-white"
+              >
+                Sign in with a different email
+              </button>
+              <button
+                type="button"
+                onClick={() => router.push('/account/tickets')}
+                className="axon-pill min-h-[44px] border-2 border-primary bg-white text-xs text-primary"
+              >
+                Back to my events
+              </button>
+            </div>
+          </section>
+        </div>
+      </main>
+    );
+  }
+
+  const latePayment = reg?.status === 'cancelled' && reg.latePaymentAllowed === true;
+  // Paid, but the attendee details were never given (for example the checkout tab was lost).
+  const detailsMissing = Boolean(reg && reg.status === 'proof_submitted' && !reg.attendeesCompletedAt);
+
   // Same expired screen guests get. The API releases a lapsed hold when it is read, so a
   // fresh load that comes back cancelled tells the truth.
-  if (holdExpired && reg?.status === 'cancelled') {
+  if (holdExpired && reg?.status === 'cancelled' && !latePayment) {
     return (
       <main className="min-h-screen bg-gray-50 py-10 flex items-center justify-center">
         <div className="w-full max-w-lg px-4">
@@ -191,7 +278,7 @@ export default function RegistrationDetailPage() {
   if (error || !reg) {
     return (
       <main className="min-h-screen bg-gray-50 py-10 flex items-center justify-center">
-        <div className="w-full max-w-lg px-4"><ErrorState title="Registration unavailable" message={error ?? 'This registration may have been removed or the link is incorrect.'} action={<button onClick={() => router.push('/account/tickets')} className="axon-pill bg-primary text-xs text-white">Back to my events</button>} /></div>
+        <div className="w-full max-w-lg px-4"><ErrorState title="We couldn't load this order" message={error ?? 'Check your connection and try again.'} action={<div className="flex flex-col gap-2 sm:flex-row"><button onClick={() => { setLoading(true); setError(null); void fetchReg(); }} className="axon-pill min-h-[44px] bg-primary text-xs text-white">Try again</button><button onClick={() => router.push('/account/tickets')} className="axon-pill min-h-[44px] border-2 border-primary bg-white text-xs text-primary">Back to my events</button></div>} /></div>
       </main>
     );
   }
@@ -260,9 +347,9 @@ export default function RegistrationDetailPage() {
               <p className="text-sm text-gray-500 mt-0.5">{reg.event.title}</p>
             </div>
             <span
-              className={`shrink-0 text-xs font-medium px-3 py-1.5 rounded-full ${STATUS_COLORS[reg.status]}`}
+              className={`shrink-0 text-xs font-medium px-3 py-1.5 rounded-full ${detailsMissing ? 'bg-amber-100 text-amber-800' : STATUS_COLORS[reg.status]}`}
             >
-              {STATUS_LABELS[reg.status]}
+              {detailsMissing ? 'Details needed' : STATUS_LABELS[reg.status]}
             </span>
           </div>
         </div>
@@ -291,7 +378,7 @@ export default function RegistrationDetailPage() {
           />
         )}
 
-        {hasPaymentInfo && reg.status === 'pending_payment' && (
+        {hasPaymentInfo && (reg.status === 'pending_payment' || latePayment) && (
           <div className="bg-violet-50 border border-violet-200 rounded-2xl p-5 space-y-3">
             <h2 className="font-semibold text-gray-900">Payment Instructions</h2>
             <div className="text-sm text-gray-700 space-y-1">
@@ -458,8 +545,34 @@ export default function RegistrationDetailPage() {
           </div>
         )}
 
+        {detailsMissing && (
+          <div className="rounded-2xl border border-amber-200 bg-amber-50 p-5 text-sm text-amber-900" data-testid="details-needed">
+            <p className="font-semibold">One step left: add the attendee details</p>
+            <p className="mt-1">
+              We have your payment screenshot. The organizer can review your order once you add the details of everyone
+              attending.
+            </p>
+            <Link
+              href={`/events/${reg.event.slug}/register?registrationId=${reg.id}${reg.tierId ? `&tierId=${encodeURIComponent(reg.tierId)}` : ''}&qty=${reg.attendeeCount}`}
+              className="axon-pill mt-3 inline-flex min-h-[44px] bg-primary text-xs text-white"
+            >
+              Add attendee details
+            </Link>
+          </div>
+        )}
+
+        {latePayment && (
+          <div className="rounded-2xl border border-amber-200 bg-amber-50 p-5 text-sm text-amber-900" data-testid="late-payment">
+            <p className="font-semibold">Your hold time ended and the seats went back on sale.</p>
+            <p className="mt-1">
+              If you already paid, upload your payment screenshot below. If the seats are still free, your order goes
+              straight to review. If they are gone, you&apos;ll see that right away and can contact the organizer.
+            </p>
+          </div>
+        )}
+
         {/* Payment proof section */}
-        {(reg.status === 'pending_payment' || reg.status === 'rejected') && (
+        {(reg.status === 'pending_payment' || reg.status === 'rejected' || latePayment) && (
           <div className="bg-white border border-gray-200 rounded-2xl p-5 space-y-4">
             <h2 className="font-semibold text-gray-900">
               {reg.status === 'rejected' ? 'Re-upload Payment Proof' : 'Upload Payment Proof'}

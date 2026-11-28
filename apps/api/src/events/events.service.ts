@@ -4,6 +4,7 @@ import {
   Injectable,
   NotFoundException,
 } from '@nestjs/common';
+import { isDetailsFirstEvent } from '../registrations/guest-order-recovery';
 import { ConfigService } from '@nestjs/config';
 import { Prisma } from '@prisma/client';
 import { PDFDocument, StandardFonts, rgb } from 'pdf-lib';
@@ -654,6 +655,10 @@ export class EventsService {
       paymentMethods: event.paymentMethods ?? null,
       isFree: event.isFree,
       platformFee: Number(event.platformFee ?? 50),
+      // Guest order recovery pilot: guests give details (and confirm their email) before paying.
+      guestDetailsFirst:
+        !event.isFree &&
+        isDetailsFirstEvent(this.config.get<string>('guestHold.detailsFirstEventIds'), event.id),
       landmark: event.landmark ?? null,
       latitude: event.latitude ? Number(event.latitude) : null,
       longitude: event.longitude ? Number(event.longitude) : null,

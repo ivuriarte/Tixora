@@ -3,6 +3,7 @@
 import { useEffect, useMemo, useState } from 'react';
 import { useQuery } from '@tanstack/react-query';
 import api from '@/lib/api';
+import { claimGuestOrders } from '@/lib/guestOrderClaim';
 import Navbar from '@/components/Navbar';
 import Footer from '@/components/marketing/Footer';
 import { ErrorState as QueryErrorState } from '@/components/ScreenState';
@@ -140,6 +141,20 @@ export default function MyEventsPage() {
         return (body?.data?.data ?? body?.data?.items ?? body?.items ?? []) as RegistrationSummary[];
       }),
   });
+
+  // Guest orders placed with this account's email (before signing up, or in another browser)
+  // are attached on arrival, then both lists are read again. Once per visit.
+  useEffect(() => {
+    let active = true;
+    void claimGuestOrders().then((claimed) => {
+      if (!active || claimed.length === 0) return;
+      void refetchRegistrations();
+      void refetchTickets();
+    });
+    return () => {
+      active = false;
+    };
+  }, [refetchRegistrations, refetchTickets]);
 
   const { upcomingTickets, pastTickets } = useMemo(() => {
     const now = Date.now();

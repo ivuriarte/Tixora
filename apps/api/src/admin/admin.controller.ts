@@ -15,7 +15,10 @@ import {
   ParseIntPipe,
   BadRequestException,
   ForbiddenException,
+  HttpCode,
+  HttpStatus,
 } from '@nestjs/common';
+import { Throttle } from '@nestjs/throttler';
 import type { Request, Response } from 'express';
 import { ApiTags, ApiOperation, ApiBearerAuth, ApiResponse } from '@nestjs/swagger';
 import { JwtAuthGuard } from '../common/guards/jwt-auth.guard';
@@ -28,6 +31,7 @@ import { CreateTierDto, UpdateTierDto } from '../ticket-tiers/dto/tier.dto';
 import { AddOrganizerMemberDto, UpdateOrganizerMemberDto, CheckinDto, RejectRegistrationDto, ReleaseHoldDto, BulkApproveDto, BulkRejectDto, RejectOrganizerDto, SetUserRoleDto, UpdatePlatformSettingsDto, ReassignRaceDistanceDto, SetOrganizerProfileVisibilityDto } from './dto/admin.dto';
 import { RegistrationsService } from '../registrations/registrations.service';
 import { CreateReferralCodeDto, SetReferralCodeStatusDto, UpdateReferralCodeDto } from './dto/referral-code.dto';
+import { SendOwnershipLinkDto } from '../registrations/dto/guest-order-recovery.dto';
 import { ExecutiveAnalyticsService } from './executive-analytics.service';
 import { EventAccessService } from '../common/services/event-access.service';
 
@@ -545,6 +549,19 @@ export class AdminController {
   ) {
     await this.adminService.assertRegistrationAccess(id, user);
     return this.registrationsService.releaseHoldByAdmin(id, user.sub, dto.reason);
+  }
+
+  @Post('registrations/:id/ownership-link')
+  @HttpCode(HttpStatus.OK)
+  @Throttle({ default: { ttl: 60_000, limit: 10 } })
+  @ApiOperation({ summary: "Email the buyer a one-time link that attaches this guest order to their account" })
+  async sendOwnershipLink(
+    @Param('id') id: string,
+    @Body() dto: SendOwnershipLinkDto,
+    @CurrentUser() user: JwtPayload,
+  ) {
+    await this.adminService.assertRegistrationAccess(id, user);
+    return this.registrationsService.sendOwnershipLink(id, user.sub, dto.email);
   }
 
   // ── Verifications Queue (cross-event) ─────────────────────────────────────

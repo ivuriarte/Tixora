@@ -6,6 +6,7 @@ import api from '@/lib/api';
 import { trackInternalFunnelEvent } from '@/lib/funnel';
 import { ErrorState, ScreenSkeleton } from '@/components/ScreenState';
 import ReservationEndState from '@/components/guest-hold/ReservationEndState';
+import SlowHandoff from '@/components/SlowHandoff';
 import {
   parseResumeFragment,
   readApiFailure,
@@ -35,6 +36,10 @@ export default function ResumePage() {
   const router = useRouter();
   const { slug } = useParams<{ slug: string }>();
   const [state, setState] = useState<ResumeState>('loading');
+  // Where the buyer goes next (shown as a manual link if the automatic hand-off is slow).
+  const [nextHref, setNextHref] = useState<string | null>(null);
+  // The first request can wait up to the 30 s timeout: never leave only a skeleton on screen.
+  const [slowLoading, setSlowLoading] = useState(false);
   const fragment = useRef<ResumeFragment | null>(null);
   const headingRef = useRef<HTMLDivElement>(null);
 
@@ -72,7 +77,9 @@ export default function ResumePage() {
           nextStep = 'details';
           tierId = body.tierId ?? '';
           attendeeCount = body.attendeeCount ?? 1;
-        } else if (body.status !== 'pending_payment') {
+        } else if (body.status !== 'pending_payment' && !(body.status === 'cancelled' && body.latePaymentAllowed)) {
+          // A released hold inside the late-payment window still goes to the payment page,
+          // which explains that the seats were released and offers the upload.
           clearStoredFragment();
           setState('invalid');
           return;
@@ -84,12 +91,13 @@ export default function ResumePage() {
 
       clearStoredFragment();
       void trackInternalFunnelEvent({ step: 'hold_resumed', status: 'success' });
-      setState('success');
-      router.replace(
+      const destination =
         nextStep === 'payment'
           ? `/events/${eventSlug}/register/payment/${registrationId}`
-          : `/events/${eventSlug}/register?registrationId=${registrationId}&tierId=${tierId}&qty=${attendeeCount}&guest=1`,
-      );
+          : `/events/${eventSlug}/register?registrationId=${registrationId}&tierId=${tierId}&qty=${attendeeCount}&guest=1`;
+      setNextHref(destination);
+      setState('success');
+      router.replace(destination);
     } catch (error) {
       const failure = readApiFailure(error);
       // Only a clear 404 is final. A network problem or throttle keeps the stored secret so
@@ -132,6 +140,15 @@ export default function ResumePage() {
     if (state !== 'loading') headingRef.current?.focus();
   }, [state]);
 
+  useEffect(() => {
+    if (state !== 'loading') {
+      setSlowLoading(false);
+      return;
+    }
+    const timer = window.setTimeout(() => setSlowLoading(true), 5000);
+    return () => window.clearTimeout(timer);
+  }, [state]);
+
   const startAgain = (
     <button
       type="button"
@@ -152,10 +169,26 @@ export default function ResumePage() {
         aria-label="Reservation status"
       >
         {state === 'loading' && <ScreenSkeleton rows={3} compact />}
+        {state === 'loading' && slowLoading && (
+          <div className="mt-3 rounded-xl border border-gray-200 bg-white px-4 py-3 text-sm text-gray-700" role="status" data-testid="resume-slow">
+            <p>This is taking longer than usual. Your reservation is safe.</p>
+            <button
+              type="button"
+              onClick={() => window.location.reload()}
+              className="axon-pill mt-3 min-h-[44px] bg-primary text-xs text-white"
+            >
+              Refresh
+            </button>
+          </div>
+        )}
         {state === 'success' && (
-          <div className="rounded-xl border border-green-200 bg-green-50 px-4 py-3 text-sm text-green-800" role="status">
-            <p className="font-semibold">Welcome back.</p>
-            <p className="mt-1">Taking you to your payment page…</p>
+          <div className="space-y-3">
+            <div className="rounded-xl border border-green-200 bg-green-50 px-4 py-3 text-sm text-green-800">
+              <p className="font-semibold">Welcome back.</p>
+            </div>
+            {nextHref && (
+              <SlowHandoff message="Taking you to your order…" continueHref={nextHref} continueLabel="Continue" />
+            )}
           </div>
         )}
         {state === 'retry' && (

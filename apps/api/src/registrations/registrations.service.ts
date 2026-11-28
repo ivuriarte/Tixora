@@ -32,6 +32,14 @@ import { GuestHoldService } from './guest-hold.service';
 import { RegistrationHoldService } from './registration-hold.service';
 import { anonymousBuyerLabel } from './registration-labels';
 import { ACTIVE_REGISTRATION_STATUSES, VALID_TICKET_STATUSES } from '../common/seats/seat-usage';
+import {
+  CLAIMABLE_BY_EMAIL_STATUSES,
+  OWNERSHIP_LINK_STATUSES,
+  OWNERSHIP_LINK_TTL_SECONDS,
+  OWNERSHIP_LINKS_PER_ORDER_PER_DAY,
+  latePaymentWindowOpen,
+  readLatePaymentFacts,
+} from './guest-order-recovery';
 
 const DUPLICATE_SUCCESSFUL_REGISTRATION_MESSAGE =
   'You have already successfully registered for this event. You cannot register twice for the same event.';
@@ -49,6 +57,8 @@ const GUEST_CHECKOUT_OTP_SEND_BUDGET_MS = 20_000;
 /** Same reply whether or not an email was actually sent (no oracle for limits or addresses). */
 const SAVE_FOR_LATER_MESSAGE = 'If the address is right, your link is on its way.';
 const LEGACY_HOLD_MS = 24 * 60 * 60 * 1000;
+/** An organizer's ownership link token: 32 random bytes, base64url. */
+const OWNERSHIP_LINK_TOKEN_PATTERN = /^[A-Za-z0-9_-]{43}$/;
 
 type SelectedSubEvent = {
   id: string;
@@ -666,6 +676,7 @@ export class RegistrationsService {
       ...safe,
       holdExpiresAt: holdExpiresAt?.toISOString() ?? null,
       resumeEmailSaved: Boolean(guestResumeEmail),
+      latePaymentAllowed: registration.status === 'cancelled' ? await this.latePaymentAllowed(id) : false,
     };
   }
 
@@ -792,17 +803,23 @@ export class RegistrationsService {
       where: {
         id: verified.registrationId,
         userId: null,
-        status: 'pending_payment',
+        status: { in: ['pending_payment', 'cancelled'] },
         guestAccessTokenHash: { not: null },
       },
       select: {
         id: true,
+        status: true,
         guestAccessTokenHash: true,
         holdExpiresAt: true,
         event: { select: { slug: true } },
       },
     });
     if (!registration?.guestAccessTokenHash) throw notValid();
+    // A hold that ran out can still take a late payment within the retention window (the payment
+    // page then says the seats were released and offers the upload). Any other cancel: not valid.
+    if (registration.status === 'cancelled' && !(await this.latePaymentAllowed(registration.id))) {
+      throw notValid();
+    }
 
     // Rotate the access token. The server only keeps a hash, so it cannot hand back
     // the old token. The update is conditional on the hash just read, so parallel
@@ -812,7 +829,7 @@ export class RegistrationsService {
       where: {
         id: registration.id,
         userId: null,
-        status: 'pending_payment',
+        status: registration.status,
         guestAccessTokenHash: registration.guestAccessTokenHash,
       },
       data: { guestAccessTokenHash: createHash('sha256').update(guestAccessToken).digest('hex') },
@@ -908,11 +925,13 @@ export class RegistrationsService {
         status: true,
         total: true,
         attendeesCompletedAt: true,
+        eventId: true,
+        holdExpiresAt: true,
       },
     });
     if (
       !registration ||
-      registration.status !== 'proof_submitted' ||
+      !(registration.status === 'proof_submitted' || this.isDetailsFirstHold(registration)) ||
       Number(registration.total) <= 0 ||
       registration.attendeesCompletedAt
     ) {
@@ -1049,6 +1068,16 @@ export class RegistrationsService {
     dto: ConfirmGuestCheckoutDto,
   ) {
     await this.assertGuestAccess(id, token);
+    const before = await this.prisma.registration.findUnique({
+      where: { id },
+      select: { status: true, eventId: true, holdExpiresAt: true },
+    });
+    // Details-first (pilot): details are confirmed BEFORE payment, but only while the hold is live.
+    // Checked before the code is touched, so a code is never used up on an order that cannot save.
+    const detailsBeforePayment = before?.status === 'pending_payment';
+    if (detailsBeforePayment && !this.isDetailsFirstHold(before)) {
+      throw new BadRequestException('This reservation is no longer on hold. Please start again.');
+    }
     const normalizedEmail = dto.email.trim().toLowerCase();
     const otpKey = `guest-checkout-otp:${id}`;
     const attemptsKey = `guest-checkout-otp-attempts:${id}`;
@@ -1157,9 +1186,269 @@ export class RegistrationsService {
       entityType: 'Registration',
       entityId: id,
       registrationId: id,
-      metadata: { emailStoredAsAttendeeContactOnly: true },
+      metadata: { emailStoredAsAttendeeContactOnly: true, beforePayment: detailsBeforePayment },
     });
+    if (detailsBeforePayment) {
+      const holdExpiresAt = await this.afterDetailsConfirmedBeforePayment(id, normalizedEmail);
+      return { ...result, holdExpiresAt: holdExpiresAt?.toISOString() ?? null };
+    }
     return result;
+  }
+
+  /** A live guest hold on a details-first (pilot) event, still unpaid. */
+  private isDetailsFirstHold(
+    registration: { status: string; eventId: string; holdExpiresAt: Date | null } | null,
+  ): boolean {
+    if (!registration || registration.status !== 'pending_payment') return false;
+    if (!this.guestHold?.isDetailsFirstEvent(registration.eventId)) return false;
+    return Boolean(registration.holdExpiresAt && registration.holdExpiresAt.getTime() > Date.now());
+  }
+
+  /**
+   * Details-first (pilot): the buyer's details and email are confirmed, payment comes next.
+   * The 60-minute payment window starts now (never shortened), and the buyer gets an email with a
+   * link back to the payment page that works in any browser. Neither step may fail the request:
+   * the details are already saved.
+   */
+  private async afterDetailsConfirmedBeforePayment(id: string, email: string): Promise<Date | null> {
+    const policy = this.requireGuestHold();
+    const now = new Date();
+    const current = await this.prisma.registration.findUnique({
+      where: { id },
+      select: {
+        holdExpiresAt: true,
+        referenceNumber: true,
+        event: { select: { slug: true, title: true } },
+      },
+    });
+    if (!current?.holdExpiresAt) return null;
+    const deadline = policy.laterOf(current.holdExpiresAt, policy.initialDeadline(now));
+    // Conditional on still being a live unpaid guest hold, so a cleanup or upload always wins.
+    const moved = await this.prisma.registration.updateMany({
+      where: { id, userId: null, status: 'pending_payment', holdExpiresAt: { gt: now } },
+      data: { holdExpiresAt: deadline },
+    });
+    if (moved.count !== 1) return current.holdExpiresAt;
+    try {
+      const webBase = this.config.get<string>('webUrl') ?? 'https://axontickets.online';
+      const resumeUrl =
+        `${webBase}/events/${current.event.slug}/register/resume` +
+        `#t=${policy.signResumeToken(id, deadline)}`;
+      const sent = await this.emailService.sendGuestDetailsSavedEmail(email, {
+        eventTitle: current.event.title,
+        referenceNumber: current.referenceNumber,
+        resumeUrl,
+        holdExpiresAt: deadline,
+      });
+      if (!sent) this.logger.warn({ msg: 'Details-first payment link email was not sent', regId: id });
+    } catch (err: unknown) {
+      this.logger.warn({ msg: 'Details-first payment link email failed', regId: id, err: (err as Error).message });
+    }
+    return deadline;
+  }
+
+  // ── Guest order recovery: claim by verified email and organizer ownership link ──
+
+  /**
+   * A signed-in buyer whose account email equals the lead attendee email of guest orders gets
+   * those orders attached to the account. Signing in proved control of that inbox, and the inbox
+   * already receives every email (and the ticket) for those orders, so this reveals nothing new.
+   * Never touches orders that already have an owner.
+   */
+  async claimGuestOrdersByEmail(userId: string) {
+    const user = await this.prisma.user.findUnique({
+      where: { id: userId },
+      select: { email: true, isVerified: true },
+    });
+    const email = user?.email?.trim().toLowerCase();
+    if (!email || !user?.isVerified) return { claimed: [] as Array<{ id: string; referenceNumber: string }> };
+
+    const candidates = await this.prisma.registration.findMany({
+      where: {
+        userId: null,
+        status: { in: [...CLAIMABLE_BY_EMAIL_STATUSES, 'cancelled'] as any[] },
+        attendees: { some: { isLead: true, email: { equals: email, mode: 'insensitive' } } },
+      },
+      orderBy: { createdAt: 'desc' },
+      take: 20,
+      select: { id: true, referenceNumber: true, status: true },
+    });
+
+    const claimed: Array<{ id: string; referenceNumber: string }> = [];
+    for (const candidate of candidates) {
+      if (candidate.status === 'cancelled' && !(await this.latePaymentAllowed(candidate.id))) continue;
+      const linked = await this.linkGuestOrderToUser(candidate.id, userId, 'REGISTRATION_CLAIMED_BY_EMAIL', {
+        status: candidate.status,
+      });
+      if (linked) claimed.push({ id: candidate.id, referenceNumber: candidate.referenceNumber });
+    }
+    if (claimed.length > 0) {
+      this.logger.log({ msg: 'Guest orders claimed by verified email', userId, count: claimed.length });
+    }
+    return { claimed };
+  }
+
+  /** Whether a released order may still take a late payment proof (see guest-order-recovery.ts). */
+  async latePaymentAllowed(id: string): Promise<boolean> {
+    const facts = await readLatePaymentFacts(this.prisma, id);
+    if (!facts) return false;
+    return latePaymentWindowOpen(facts, this.guestHold?.unpaidRetentionHours ?? 72);
+  }
+
+  /** Attaches an unowned order to an account. Conditional on still having no owner. */
+  private async linkGuestOrderToUser(
+    id: string,
+    userId: string,
+    auditAction: string,
+    metadata: Record<string, unknown>,
+    performedById: string = userId,
+  ): Promise<boolean> {
+    const updated = await this.prisma.registration.updateMany({
+      where: { id, userId: null },
+      data: {
+        userId,
+        guestEmail: null,
+        guestAccessTokenHash: null,
+        accountConsent: true,
+        accountConsentAt: new Date(),
+      },
+    });
+    if (updated.count !== 1) return false;
+    await this.audit.log({
+      action: auditAction,
+      entityType: 'Registration',
+      entityId: id,
+      registrationId: id,
+      performedById,
+      metadata: { ...metadata, linkedUserId: userId },
+    });
+    return true;
+  }
+
+  /**
+   * The organizer (event access already checked by the caller) sends the buyer a one-time link.
+   * The buyer opens it, signs in with THAT email, and the order is attached to their account.
+   * Two separate proofs: the organizer confirmed the payment, the buyer proves the inbox.
+   */
+  async sendOwnershipLink(id: string, actorUserId: string, rawEmail: string) {
+    const email = rawEmail.trim().toLowerCase();
+    const registration = await this.prisma.registration.findUnique({
+      where: { id },
+      select: {
+        id: true,
+        userId: true,
+        status: true,
+        referenceNumber: true,
+        event: { select: { title: true } },
+      },
+    });
+    if (!registration) throw new NotFoundException('Registration not found');
+    if (registration.userId) {
+      throw new BadRequestException('This order is already linked to an account. The buyer can sign in to see it.');
+    }
+    const statusAllowed =
+      (OWNERSHIP_LINK_STATUSES as readonly string[]).includes(registration.status) ||
+      (registration.status === 'cancelled' && (await this.latePaymentAllowed(id)));
+    if (!statusAllowed) {
+      throw new BadRequestException('This order can no longer be linked to an account.');
+    }
+
+    const sends = await this.redis.incrementWithTtl(`ownership-link-sends:${id}`, 86_400);
+    if (sends.count > OWNERSHIP_LINKS_PER_ORDER_PER_DAY) {
+      throw new HttpException(
+        { message: 'Too many links were sent for this order today. Please try again tomorrow.', retryAfterSeconds: sends.ttlSeconds },
+        HttpStatus.TOO_MANY_REQUESTS,
+      );
+    }
+
+    const token = randomBytes(32).toString('base64url');
+    const tokenHash = createHash('sha256').update(token).digest('hex');
+    const pointerKey = `ownership-link-current:${id}`;
+    const previous = await this.redis.get(pointerKey);
+    if (previous) await this.redis.del(`ownership-link:${previous}`);
+    await this.redis.set(
+      `ownership-link:${tokenHash}`,
+      JSON.stringify({ registrationId: id, email, issuedBy: actorUserId }),
+      OWNERSHIP_LINK_TTL_SECONDS,
+    );
+    await this.redis.set(pointerKey, tokenHash, OWNERSHIP_LINK_TTL_SECONDS);
+
+    const webBase = this.config.get<string>('webUrl') ?? 'https://axontickets.online';
+    const sent = await this.emailService.sendOwnershipLinkEmail(email, {
+      eventTitle: registration.event.title,
+      referenceNumber: registration.referenceNumber,
+      claimUrl: `${webBase}/claim-order#t=${token}`,
+      expiresInHours: OWNERSHIP_LINK_TTL_SECONDS / 3600,
+    });
+    if (!sent) {
+      await Promise.all([this.redis.del(`ownership-link:${tokenHash}`), this.redis.del(pointerKey)]);
+      await this.redis.decrementIfPositive(`ownership-link-sends:${id}`);
+      throw new ServiceUnavailableException('We could not send the email right now. Please try again.');
+    }
+
+    await this.audit.log({
+      action: 'REGISTRATION_OWNERSHIP_LINK_SENT',
+      entityType: 'Registration',
+      entityId: id,
+      registrationId: id,
+      performedById: actorUserId,
+      // Only the domain: enough to recognise a typo, without copying the address into the log.
+      metadata: { recipientDomain: email.split('@')[1] ?? null },
+    });
+    return { message: 'Link sent', expiresInHours: OWNERSHIP_LINK_TTL_SECONDS / 3600 };
+  }
+
+  /** The buyer, signed in, uses the organizer's link. Single use; the link email must match. */
+  async claimByOwnershipLink(rawToken: string, userId: string) {
+    const notValid = () =>
+      new NotFoundException('This link is no longer valid. Ask the organizer to send you a new one.');
+    const token = typeof rawToken === 'string' ? rawToken.trim() : '';
+    if (!OWNERSHIP_LINK_TOKEN_PATTERN.test(token)) throw notValid();
+    const tokenHash = createHash('sha256').update(token).digest('hex');
+    const key = `ownership-link:${tokenHash}`;
+    const raw = await this.redis.get(key);
+    if (!raw) throw notValid();
+    let record: { registrationId?: string; email?: string };
+    try {
+      record = JSON.parse(raw) as { registrationId?: string; email?: string };
+    } catch {
+      throw notValid();
+    }
+    if (!record.registrationId || !record.email) throw notValid();
+
+    const user = await this.prisma.user.findUnique({ where: { id: userId }, select: { email: true } });
+    if (!user?.email || user.email.trim().toLowerCase() !== record.email) {
+      throw new BadRequestException({
+        message: 'This link was sent to a different email address. Sign out, then sign in with the email that received the link.',
+        code: 'OWNERSHIP_LINK_EMAIL_MISMATCH',
+      });
+    }
+
+    const registration = await this.prisma.registration.findUnique({
+      where: { id: record.registrationId },
+      select: { id: true, userId: true, referenceNumber: true, event: { select: { slug: true } } },
+    });
+    if (!registration) throw notValid();
+    if (registration.userId === userId) {
+      await this.redis.deleteIfEquals(key, raw);
+      return { registrationId: registration.id, referenceNumber: registration.referenceNumber, eventSlug: registration.event.slug };
+    }
+    if (registration.userId) {
+      throw new ConflictException('This order is already linked to another account. Please contact the organizer.');
+    }
+    // Single use: removing the stored link is the claim, so two tabs cannot both use it.
+    if ((await this.redis.deleteIfEquals(key, raw)) !== 1) throw notValid();
+    const linked = await this.linkGuestOrderToUser(
+      registration.id,
+      userId,
+      'REGISTRATION_OWNERSHIP_LINK_CLAIMED',
+      {},
+    );
+    if (!linked) {
+      throw new ConflictException('This order is already linked to another account. Please contact the organizer.');
+    }
+    await this.redis.del(`ownership-link-current:${registration.id}`);
+    return { registrationId: registration.id, referenceNumber: registration.referenceNumber, eventSlug: registration.event.slug };
   }
 
   async claimAndComplete(
@@ -1905,6 +2194,10 @@ export class RegistrationsService {
       rejectionReason: reg.rejectionReason,
       // Only an unpaid hold has a countdown; null for everything else.
       holdExpiresAt: reg.status === 'pending_payment' ? reg.holdExpiresAt?.toISOString() ?? null : null,
+      // Null while the buyer still has to give the attendee details (the page shows that step).
+      attendeesCompletedAt: reg.attendeesCompletedAt?.toISOString() ?? null,
+      // A hold that ran out within the retention window can still take a late payment proof.
+      latePaymentAllowed: reg.status === 'cancelled' ? await this.latePaymentAllowed(reg.id) : false,
       isFree: Number(reg.total) === 0,
       createdAt: reg.createdAt.toISOString(),
       updatedAt: reg.updatedAt.toISOString(),
@@ -2059,14 +2352,18 @@ export class RegistrationsService {
       throw transactionError;
     }
 
-    await this.sendSubmissionEmails(
-      reg.referenceNumber,
-      reg.event.title,
-      reg.event.slug,
-      dto.attendees,
-      userId ? id : undefined,
-      userId ? 'authenticated' : 'guest',
-    );
+    // A guest who gave details before paying (details-first) has submitted nothing yet: the
+    // "we received your transaction" email goes out when the payment proof arrives instead.
+    if (!(userId === null && reg.status === 'pending_payment')) {
+      await this.sendSubmissionEmails(
+        reg.referenceNumber,
+        reg.event.title,
+        reg.event.slug,
+        dto.attendees,
+        userId ? id : undefined,
+        userId ? 'authenticated' : 'guest',
+      );
+    }
     return {
       message: 'Attendees updated',
       registrationId: id,
@@ -2522,6 +2819,12 @@ export class RegistrationsService {
           reg.event.title,
           reason,
           `${webBase}/registrations/${reg.id}`,
+          {
+            total: Number(reg.total),
+            // A guest order opens only after signing in with this same email (it is then attached
+            // to that account automatically), so the email says so.
+            signInEmail: reg.userId ? undefined : lead.email,
+          },
         );
       } catch (e: unknown) {
         const err = e as Error;

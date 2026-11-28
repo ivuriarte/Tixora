@@ -200,6 +200,11 @@ interface Props {
    * another account. The parent shows the "We couldn't open this registration" screen.
    */
   onOrderNotOwned?: () => void;
+  /**
+   * Guest order recovery pilot (details-first): a guest confirms the details and email BEFORE
+   * paying. After the code, the buyer goes to the payment page instead of the "submitted" page.
+   */
+  detailsFirst?: boolean;
 }
 
 export default function RegistrationForm({
@@ -233,6 +238,7 @@ export default function RegistrationForm({
   initialPartnerConsent,
   proofUploaded = false,
   onOrderNotOwned,
+  detailsFirst = false,
 }: Props) {
   const router = useRouter();
   const currentUser = useAuthStore((s) => s.user);
@@ -692,8 +698,14 @@ export default function RegistrationForm({
           { email: leadEmail, otp: checkoutOtp, ...attendeeUpdatePayload() },
           { headers: { 'x-registration-token': guestAccessToken } },
         );
-        const referenceNumber = response.data.data?.referenceNumber ?? response.data.referenceNumber ?? '';
+        const confirmed = (response.data.data ?? response.data) as { referenceNumber?: string; status?: string };
+        const referenceNumber = confirmed.referenceNumber ?? '';
         trackConfirm('details_confirm_succeeded', 'success');
+        if (confirmed.status === 'pending_payment') {
+          // Details-first: details and email are confirmed; payment is the next step.
+          router.push(`/events/${eventSlug}/register/payment/${registrationId}`);
+          return;
+        }
         router.push(`/events/${eventSlug}/register/complete?registrationId=${registrationId}&scenario=guest&reference=${encodeURIComponent(referenceNumber)}`);
         return;
       }
@@ -949,6 +961,18 @@ export default function RegistrationForm({
           {notes.trim() && <p className="mt-3 text-sm text-gray-600"><span className="font-medium">Notes:</span> {notes}</p>}
         </section>
 
+        {detailsFirst && (
+          <div className="rounded-xl border border-emerald-200 bg-emerald-50 px-4 py-3 text-sm text-emerald-900" data-testid="details-first-next">
+            <p className="font-semibold">Next: payment</p>
+            <p className="mt-1">
+              After you enter the code, we show the payment details. Pay within 60 minutes and upload your screenshot to keep
+              your seats. We also email you a link back to the payment page, so you can switch to your banking app.
+            </p>
+            <p className="mt-1 text-xs text-emerald-800">
+              If you don&apos;t pay, your seats are released when the time runs out and we delete your details within 72 hours.
+            </p>
+          </div>
+        )}
         {checkoutMode !== 'authenticated' && (
           <div className="rounded-xl border border-primary/20 bg-primary/5 px-4 py-3 text-sm text-gray-700">
             {checkoutMode === 'guest'

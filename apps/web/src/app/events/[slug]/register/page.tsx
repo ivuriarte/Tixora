@@ -18,6 +18,9 @@ import { DEFAULT_OTP_WAIT_SECONDS, canResumeCode, readOtpCooldown } from '@/lib/
 import toast from 'react-hot-toast';
 import { formatPHP } from '@axon-tickets/utils';
 import type { EventOptionalInclusion } from '@axon-tickets/types';
+import HoldBanner from '@/components/guest-hold/HoldBanner';
+import SlowHandoff from '@/components/SlowHandoff';
+import { claimGuestOrder } from '@/lib/guestOrderClaim';
 
 const RESEND_COOLDOWN = DEFAULT_OTP_WAIT_SECONDS;
 
@@ -74,6 +77,8 @@ interface EventData {
   /** Public organizer page, used by the "We couldn't open this registration" screen. */
   organizerName?: string | null;
   organizerSlug?: string | null;
+  /** Guest order recovery pilot: guests give details (and confirm their email) before paying. */
+  guestDetailsFirst?: boolean;
 }
 
 interface AttendeeFields {
@@ -905,6 +910,10 @@ export default function RegisterPage() {
   const ownershipCheckedRef = useRef<string | null>(null);
   const notOwnedTrackedRef = useRef(false);
   const [proofUploaded, setProofUploaded] = useState(false);
+  // The existing order's state, for the details-first flow (details before payment).
+  const [orderStatus, setOrderStatus] = useState<string | null>(null);
+  const [orderDetailsDone, setOrderDetailsDone] = useState(false);
+  const [orderHoldExpiresAt, setOrderHoldExpiresAt] = useState<string | null>(null);
 
   // Holds attendee data collected by GuestWizard so RegistrationForm can pre-fill after OTP success.
   const pendingGuestData = useRef<{
@@ -977,9 +986,23 @@ export default function RegisterPage() {
                   setOwnership('ok');
                   return r.data?.data ?? r.data;
                 })
-                .catch((err: unknown) => {
-                  // 404 = not this account's registration. Any other failure: carry on as before.
-                  setOwnership(readApiFailure(err).status === 404 ? 'notyours' : 'ok');
+                .catch(async (err: unknown) => {
+                  // 404 = not on this account. It may be a guest order made with this same email:
+                  // ask the server to attach it, then read it again. Otherwise "not yours".
+                  if (readApiFailure(err).status !== 404) {
+                    setOwnership('ok');
+                    return null;
+                  }
+                  if (await claimGuestOrder(existingRegistrationId)) {
+                    try {
+                      const again = await api.get(`/registrations/${existingRegistrationId}`);
+                      setOwnership('ok');
+                      return again.data?.data ?? again.data;
+                    } catch {
+                      // fall through to the clear screen
+                    }
+                  }
+                  setOwnership('notyours');
                   return null;
                 });
             })()
@@ -997,6 +1020,9 @@ export default function RegisterPage() {
       setEvent(eventJson.data);
       setProofUploaded(Array.isArray(regData?.proofs) && regData.proofs.length > 0);
       setOrderTier(readOrderTier(regData));
+      setOrderStatus(typeof regData?.status === 'string' ? regData.status : null);
+      setOrderDetailsDone(Boolean(regData?.attendeesCompletedAt));
+      setOrderHoldExpiresAt(typeof regData?.holdExpiresAt === 'string' ? regData.holdExpiresAt : null);
 
       if (Array.isArray(regData?.attendees) && regData.attendees.length > 0) {
         const sorted = [...regData.attendees].sort(
@@ -1061,8 +1087,25 @@ export default function RegisterPage() {
         setOrderTier(readOrderTier(registration));
         setOwnership('ok');
       })
-      .catch((err: unknown) => {
-        setOwnership(readApiFailure(err).status === 404 ? 'notyours' : 'ok');
+      .catch(async (err: unknown) => {
+        if (readApiFailure(err).status !== 404) {
+          setOwnership('ok');
+          return;
+        }
+        // Same as on load: a guest order made with this account's email is attached, then read.
+        if (await claimGuestOrder(existingRegistrationId)) {
+          try {
+            const again = await api.get(`/registrations/${existingRegistrationId}`);
+            const registration = again.data?.data ?? again.data;
+            setProofUploaded(Array.isArray(registration?.proofs) && registration.proofs.length > 0);
+            setOrderTier(readOrderTier(registration));
+            setOwnership('ok');
+            return;
+          } catch {
+            // fall through
+          }
+        }
+        setOwnership('notyours');
       });
   }, [isAuthenticated, isHydrating, existingRegistrationId, searchParams.guest]);
 
@@ -1178,7 +1221,12 @@ export default function RegisterPage() {
                 const body = existing.data?.data ?? existing.data;
                 const deadline = body?.holdExpiresAt ? Date.parse(body.holdExpiresAt) : NaN;
                 if (body?.status === 'pending_payment' && (!Number.isFinite(deadline) || deadline > Date.now())) {
-                  router.replace(`/events/${event.slug}/register/payment/${remembered.registrationId}`);
+                  // Details-first: back to the details unless they were already confirmed.
+                  router.replace(
+                    event.guestDetailsFirst && !body?.attendeesCompletedAt
+                      ? `/events/${event.slug}/register?registrationId=${remembered.registrationId}&tierId=${encodeURIComponent(selectedTier.id)}&qty=${qty}&guest=1`
+                      : `/events/${event.slug}/register/payment/${remembered.registrationId}`,
+                  );
                   return;
                 }
                 renewedHold = true;
@@ -1221,6 +1269,13 @@ export default function RegisterPage() {
             tierId: selectedTier.id,
             qty,
           });
+        }
+        if (!isAuthenticated && event.guestDetailsFirst) {
+          // Details-first (pilot): the seats are held; details and email come before payment.
+          router.replace(
+            `/events/${event.slug}/register?registrationId=${registration.id}&tierId=${encodeURIComponent(selectedTier.id)}&qty=${qty}&guest=1`,
+          );
+          return;
         }
         router.replace(
           `/events/${event.slug}/register/payment/${registration.id}${renewedHold ? '?renewed=1' : ''}`,
@@ -1372,6 +1427,13 @@ export default function RegisterPage() {
   const isLoggedInSinglePaidCheckout = Boolean(
     isPaidEvent && existingRegistrationId && isAuthenticated && qty === 1,
   );
+  // Guest order recovery pilot: a guest gives details (and confirms the email) before paying.
+  const guestDetailsFirst = Boolean(isPaidEvent && event.guestDetailsFirst && !isAuthenticated && !hasOptionalInclusions);
+  const detailsFirstOrder = Boolean(
+    guestDetailsFirst && guestAccessToken && existingRegistrationId && !proofUploaded &&
+      (orderStatus === 'pending_payment' || orderStatus === 'cancelled'),
+  );
+  const paymentHref = existingRegistrationId ? `/events/${event.slug}/register/payment/${existingRegistrationId}` : `/events/${event.slug}`;
 
   return (
     <main className="min-h-screen bg-gray-50 py-10">
@@ -1384,11 +1446,21 @@ export default function RegisterPage() {
               ? inclusionCheckoutStage === 'addons' ? 2 : 1
               : isLoggedInSinglePaidCheckout
                 ? 2
-                : isPaidEvent
-                  ? paidCheckoutStage === 'details' ? 2 : 3
-                  : 1
+                : guestDetailsFirst && !proofUploaded
+                  ? 1
+                  : isPaidEvent
+                    ? paidCheckoutStage === 'details' ? 2 : 3
+                    : 1
           }
-          flow={isLoggedInSinglePaidCheckout ? 'paid-single' : isPaidEvent ? 'paid-payment-first' : 'legacy'}
+          flow={
+            isLoggedInSinglePaidCheckout
+              ? 'paid-single'
+              : guestDetailsFirst && !proofUploaded
+                ? 'legacy'
+                : isPaidEvent
+                  ? 'paid-payment-first'
+                  : 'legacy'
+          }
           includesAddOns={hasOptionalInclusions}
         />
 
@@ -1462,10 +1534,28 @@ export default function RegisterPage() {
               </>
             ) : (
               <div className="flex items-center justify-center gap-2 text-sm text-gray-600">
-                <Spinner /> Preparing secure payment…
+                <Spinner /> {guestDetailsFirst ? 'Holding your seats…' : 'Preparing secure payment…'}
               </div>
             )}
           </div>
+        ) : detailsFirstOrder ? (
+          orderDetailsDone || orderStatus === 'cancelled' ? (
+            // Details already confirmed (or the hold ended): the payment page decides what is next.
+            <SlowHandoff redirect message="Taking you to the payment page…" continueHref={paymentHref} continueLabel="Go to the payment page" />
+          ) : (
+            <div className="space-y-4">
+              <HoldBanner deadlineIso={orderHoldExpiresAt} onExpired={() => router.replace(paymentHref)} />
+              <RegistrationForm
+                {...registrationFormProps}
+                initialAttendees={initialAttendees}
+                initialNotes={initialNotes}
+                guestAccessToken={guestAccessToken ?? undefined}
+                checkoutMode="guest"
+                detailsFirst
+                onCheckoutStageChange={setPaidCheckoutStage}
+              />
+            </div>
+          )
         ) : guestAccessToken && existingRegistrationId ? (
           !isPaidEvent ? (
             <RegistrationForm

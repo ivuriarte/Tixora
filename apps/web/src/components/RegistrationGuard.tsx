@@ -58,6 +58,10 @@ interface Props {
     qrImageUrl?: string;
   }> | null;
   disabled: boolean;
+  isFree?: boolean;
+  platformFee?: number | null;
+  /** The event runs the details-first pilot (only applies to visitors who are not signed in). */
+  guestDetailsFirst?: boolean;
 }
 
 export default function RegistrationGuard({
@@ -72,6 +76,9 @@ export default function RegistrationGuard({
   gcashNumber,
   paymentMethods,
   disabled,
+  isFree = false,
+  platformFee,
+  guestDetailsFirst = false,
 }: Props) {
   const { isAuthenticated, isHydrating } = useAuthStore();
   const isHydrated = !isHydrating;
@@ -205,6 +212,9 @@ export default function RegistrationGuard({
         gcashNumber={gcashNumber ?? null}
         paymentMethods={paymentMethods ?? null}
         disabled={disabled}
+        isFree={isFree}
+        platformFee={platformFee}
+        detailsFirst={guestDetailsFirst && !isAuthenticated}
       />
     );
   }

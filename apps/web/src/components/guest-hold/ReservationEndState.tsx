@@ -4,6 +4,7 @@ import { useEffect, useId, useRef } from 'react';
 import Link from 'next/link';
 import { useRouter } from 'next/navigation';
 import { EmptyState, ErrorState } from '@/components/ScreenState';
+import { useAuthStore } from '@/store/auth.store';
 
 export type ReservationEndVariant =
   | 'expired'
@@ -69,6 +70,7 @@ const COPY: Record<ReservationEndVariant, { title: string; message: string }> = 
  */
 function NotYoursBody({ slug, organizer, helpId }: { slug: string; organizer?: { name: string; slug: string } | null; helpId: string }) {
   const router = useRouter();
+  const logout = useAuthStore((state) => state.logout);
   const hasOrganizer = Boolean(organizer?.slug && organizer?.name);
   const paidAdvice =
     'please keep your payment receipt (a screenshot is fine). Note the amount, the time you paid, and the reference number on it. ';
@@ -88,6 +90,10 @@ function NotYoursBody({ slug, organizer, helpId }: { slug: string; organizer?: {
             {hasOrganizer
               ? 'Then contact the organizer and share those details.'
               : 'Then get in touch with the people who run this event, using the page or post where you first found it.'}
+          </p>
+          <p>
+            <strong>If you used a different email for this registration:</strong> sign in with that email instead. It
+            appears as soon as you do.
           </p>
           <p>
             <strong>If you haven&apos;t paid yet:</strong> you can start again.
@@ -113,9 +119,21 @@ function NotYoursBody({ slug, organizer, helpId }: { slug: string; organizer?: {
           )}
           <button
             type="button"
+            data-testid="notyours-other-email"
+            onClick={() => {
+              const here = `${window.location.pathname}${window.location.search}`;
+              logout();
+              router.push(`/auth/login?redirect=${encodeURIComponent(here)}`);
+            }}
+            className="axon-pill h-auto min-h-[44px] border-2 border-primary bg-white py-2.5 text-base normal-case tracking-normal text-primary"
+          >
+            Sign in with a different email
+          </button>
+          <button
+            type="button"
             onClick={() => router.push(`/events/${slug}`)}
             data-testid="notyours-start-again"
-            className="axon-pill min-h-[44px] border-2 border-primary bg-white text-base normal-case tracking-normal text-primary"
+            className="axon-pill h-auto min-h-[44px] border-2 border-primary bg-white py-2.5 text-base normal-case tracking-normal text-primary"
           >
             Start again
           </button>

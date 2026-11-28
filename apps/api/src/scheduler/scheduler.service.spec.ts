@@ -198,7 +198,9 @@ function makeCleanup(rows: { deadline?: string[]; legacy?: string[] } = {}) {
   const findMany = jest
     .fn()
     .mockResolvedValueOnce((rows.deadline ?? []).map((id) => ({ id })))
-    .mockResolvedValueOnce((rows.legacy ?? []).map((id) => ({ id })));
+    .mockResolvedValueOnce((rows.legacy ?? []).map((id) => ({ id })))
+    // Third query: unpaid guest details past the retention window (none here).
+    .mockResolvedValueOnce([]);
   const holds = { releasePendingHold: jest.fn().mockResolvedValue({ released: true }) };
   const optionalInclusions = { expireDueReservations: jest.fn().mockResolvedValue(0) };
   const service = new SchedulerService(
