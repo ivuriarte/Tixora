@@ -4,7 +4,7 @@ import { useEffect, useId, useRef } from 'react';
 import Link from 'next/link';
 import { useRouter } from 'next/navigation';
 import { EmptyState, ErrorState } from '@/components/ScreenState';
-import { useAuthStore } from '@/store/auth.store';
+import { signOutEverywhere } from '@/lib/signOut';
 
 export type ReservationEndVariant =
   | 'expired'
@@ -70,7 +70,6 @@ const COPY: Record<ReservationEndVariant, { title: string; message: string }> = 
  */
 function NotYoursBody({ slug, organizer, helpId }: { slug: string; organizer?: { name: string; slug: string } | null; helpId: string }) {
   const router = useRouter();
-  const logout = useAuthStore((state) => state.logout);
   const hasOrganizer = Boolean(organizer?.slug && organizer?.name);
   const paidAdvice =
     'please keep your payment receipt (a screenshot is fine). Note the amount, the time you paid, and the reference number on it. ';
@@ -93,7 +92,7 @@ function NotYoursBody({ slug, organizer, helpId }: { slug: string; organizer?: {
           </p>
           <p>
             <strong>If you used a different email for this registration:</strong> sign in with that email instead. It
-            appears as soon as you do.
+            appears as soon as you do. If it still doesn&apos;t, ask the organizer to send you a link to it.
           </p>
           <p>
             <strong>If you haven&apos;t paid yet:</strong> you can start again.
@@ -120,9 +119,9 @@ function NotYoursBody({ slug, organizer, helpId }: { slug: string; organizer?: {
           <button
             type="button"
             data-testid="notyours-other-email"
-            onClick={() => {
+            onClick={async () => {
               const here = `${window.location.pathname}${window.location.search}`;
-              logout();
+              await signOutEverywhere();
               router.push(`/auth/login?redirect=${encodeURIComponent(here)}`);
             }}
             className="axon-pill h-auto min-h-[44px] border-2 border-primary bg-white py-2.5 text-base normal-case tracking-normal text-primary"

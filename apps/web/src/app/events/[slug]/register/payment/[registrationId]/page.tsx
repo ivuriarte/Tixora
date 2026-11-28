@@ -115,7 +115,12 @@ export default function PaymentStepPage() {
           // page with an error screen because of a momentary network problem.
         } else if (!guestToken && failure.status === 404) {
           // A guest order made with this account's email is attached to the account, then read.
-          if (await claimGuestOrder(registrationId)) {
+          const claim = await claimGuestOrder(registrationId);
+          if (claim === 'failed') {
+            setError('We could not load your order. Check your connection and try again.');
+            return null;
+          }
+          if (claim === 'claimed') {
             try {
               const again = await api.get(`/registrations/${registrationId}`);
               const body = again.data?.data ?? again.data;
@@ -378,7 +383,15 @@ export default function PaymentStepPage() {
   }
 
   if (reg.status !== 'pending_payment' && reg.status !== 'rejected' && !latePayment) {
-    const nextHref = guestAccessToken ? `/events/${slug}` : `/registrations/${registrationId}`;
+    // A guest whose order is complete (details given, proof in) goes to the confirmation page,
+    // never back to the event page, where they might think the upload failed and pay again.
+    const completeGuestOrder =
+      guestAccessToken && order.attendeesCompletedAt && ['pending_approval', 'verified'].includes(reg.status);
+    const nextHref = completeGuestOrder
+      ? `/events/${slug}/register/complete?registrationId=${registrationId}&scenario=guest&reference=${encodeURIComponent(reg.referenceNumber ?? '')}`
+      : guestAccessToken
+        ? `/events/${slug}`
+        : `/registrations/${registrationId}`;
     return (
       <main className="min-h-screen bg-gray-50 py-10">
         <div className="max-w-2xl mx-auto px-4 sm:px-6">

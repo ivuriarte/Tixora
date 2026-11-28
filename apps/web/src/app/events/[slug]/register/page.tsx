@@ -914,6 +914,10 @@ export default function RegisterPage() {
   const [orderStatus, setOrderStatus] = useState<string | null>(null);
   const [orderDetailsDone, setOrderDetailsDone] = useState(false);
   const [orderHoldExpiresAt, setOrderHoldExpiresAt] = useState<string | null>(null);
+  // The order's real total from the server (service fee included), for the summary strip.
+  const [orderTotalPesos, setOrderTotalPesos] = useState<number | null>(null);
+  // The guest read of an existing order failed (details-first shows "Try again", not a wrong screen).
+  const [guestReadFailed, setGuestReadFailed] = useState(false);
 
   // Holds attendee data collected by GuestWizard so RegistrationForm can pre-fill after OTP success.
   const pendingGuestData = useRef<{
@@ -973,8 +977,14 @@ export default function RegisterPage() {
             .get(`/registrations/guest/${existingRegistrationId}`, {
               headers: { 'x-registration-token': scopedGuestToken },
             })
-            .then((r) => r.data?.data ?? r.data)
-            .catch(() => null)
+            .then((r) => {
+              setGuestReadFailed(false);
+              return r.data?.data ?? r.data;
+            })
+            .catch(() => {
+              setGuestReadFailed(true);
+              return null;
+            })
         : getAccessToken()
           ? (() => {
               // This request is also the ownership check: the effect below must not repeat it.
@@ -993,7 +1003,8 @@ export default function RegisterPage() {
                     setOwnership('ok');
                     return null;
                   }
-                  if (await claimGuestOrder(existingRegistrationId)) {
+                  const claim = await claimGuestOrder(existingRegistrationId);
+                  if (claim === 'claimed') {
                     try {
                       const again = await api.get(`/registrations/${existingRegistrationId}`);
                       setOwnership('ok');
@@ -1002,7 +1013,9 @@ export default function RegisterPage() {
                       // fall through to the clear screen
                     }
                   }
-                  setOwnership('notyours');
+                  // A failed claim (network, rate limit) is not "not yours": carry on; the server
+                  // still refuses any save on an order that is not this account's.
+                  setOwnership(claim === 'failed' ? 'ok' : 'notyours');
                   return null;
                 });
             })()
@@ -1023,6 +1036,7 @@ export default function RegisterPage() {
       setOrderStatus(typeof regData?.status === 'string' ? regData.status : null);
       setOrderDetailsDone(Boolean(regData?.attendeesCompletedAt));
       setOrderHoldExpiresAt(typeof regData?.holdExpiresAt === 'string' ? regData.holdExpiresAt : null);
+      setOrderTotalPesos(regData && Number.isFinite(Number(regData.total)) ? Number(regData.total) : null);
 
       if (Array.isArray(regData?.attendees) && regData.attendees.length > 0) {
         const sorted = [...regData.attendees].sort(
@@ -1093,7 +1107,12 @@ export default function RegisterPage() {
           return;
         }
         // Same as on load: a guest order made with this account's email is attached, then read.
-        if (await claimGuestOrder(existingRegistrationId)) {
+        const claim = await claimGuestOrder(existingRegistrationId);
+        if (claim === 'failed') {
+          setOwnership('ok');
+          return;
+        }
+        if (claim === 'claimed') {
           try {
             const again = await api.get(`/registrations/${existingRegistrationId}`);
             const registration = again.data?.data ?? again.data;
@@ -1479,7 +1498,9 @@ export default function RegisterPage() {
             <span className="text-gray-500"> × {qty}</span>
           </div>
           <span className="text-sm font-semibold text-primary">
-            {event.isFree || tier.price === 0 ? 'Free' : formatPHP(tier.price * qty)}
+            {orderTotalPesos !== null
+              ? orderTotalPesos === 0 ? 'Free' : `${formatPHP(orderTotalPesos)} total`
+              : event.isFree || tier.price === 0 ? 'Free' : formatPHP(tier.price * qty)}
           </span>
         </div>
         {tier.inclusions && tier.inclusions.length > 0 && (
@@ -1538,13 +1559,44 @@ export default function RegisterPage() {
               </div>
             )}
           </div>
+        ) : guestDetailsFirst && existingRegistrationId && searchParams.guest === '1' && orderStatus === null ? (
+          guestReadFailed ? (
+            <ErrorState
+              title="We couldn't open your reservation"
+              message="Check your connection and try again. Your seats are still held."
+              action={
+                <button
+                  type="button"
+                  onClick={() => {
+                    setGuestReadFailed(false);
+                    void loadPage();
+                  }}
+                  className="axon-pill min-h-[44px] bg-primary text-xs text-white"
+                >
+                  Try again
+                </button>
+              }
+            />
+          ) : (
+            <div>
+              <ScreenSkeleton compact rows={3} />
+              <p role="status" className="mt-2 text-sm text-gray-600">Opening your reservation…</p>
+            </div>
+          )
         ) : detailsFirstOrder ? (
           orderDetailsDone || orderStatus === 'cancelled' ? (
             // Details already confirmed (or the hold ended): the payment page decides what is next.
             <SlowHandoff redirect message="Taking you to the payment page…" continueHref={paymentHref} continueLabel="Go to the payment page" />
           ) : (
             <div className="space-y-4">
-              <HoldBanner deadlineIso={orderHoldExpiresAt} onExpired={() => router.replace(paymentHref)} />
+              <HoldBanner
+                deadlineIso={orderHoldExpiresAt}
+                onExpired={() => {
+                  // Ask the server (it may hold the seats a few minutes longer); a released hold
+                  // then goes to the payment page, which explains what is still possible.
+                  void loadPage();
+                }}
+              />
               <RegistrationForm
                 {...registrationFormProps}
                 initialAttendees={initialAttendees}

@@ -10,6 +10,7 @@ const NOW = new Date('2026-11-29T10:00:00.000Z');
 function build(current: { status: string; userId: string | null; proofs: number }, retentionHours = 72) {
   const due = [{ id: 'reg-1', attendees: [{ id: 'att-11111111-aaaa' }, { id: 'att-22222222-bbbb' }] }];
   const tx = {
+    $queryRaw: jest.fn().mockResolvedValue([]),
     registration: {
       findUnique: jest.fn().mockResolvedValue({ status: current.status, userId: current.userId, _count: { proofs: current.proofs } }),
       update: jest.fn().mockResolvedValue({}),
@@ -51,6 +52,8 @@ describe('purgeUnpaidGuestDetails', () => {
   it('anonymises every attendee, drops the email claims and tokens, and audits the count only', async () => {
     const { service, tx, audit } = build({ status: 'cancelled', userId: null, proofs: 0 });
     await expect(service.purgeUnpaidGuestDetails(NOW, Date.now())).resolves.toBe(1);
+    // The row is locked before the re-check, so a late proof upload either wins or waits.
+    expect(tx.$queryRaw).toHaveBeenCalledTimes(1);
     expect(tx.attendee.update).toHaveBeenCalledTimes(2);
     expect(tx.attendee.update.mock.calls[0][0].data).toEqual(
       expect.objectContaining({ firstName: 'Deleted', email: null, phone: null, birthday: null, city: null }),

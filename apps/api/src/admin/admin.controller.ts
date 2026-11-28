@@ -560,8 +560,9 @@ export class AdminController {
     @Body() dto: SendOwnershipLinkDto,
     @CurrentUser() user: JwtPayload,
   ) {
-    await this.adminService.assertRegistrationAccess(id, user);
-    return this.registrationsService.sendOwnershipLink(id, user.sub, dto.email);
+    // Moving an order to someone's account needs the event "manage" capability (not read-only).
+    await this.eventAccess.assertRegistrationCapability(id, user, 'events.manage');
+    return this.registrationsService.sendOwnershipLink(id, user.sub, dto.email, user.isAdmin === true);
   }
 
   // ── Verifications Queue (cross-event) ─────────────────────────────────────

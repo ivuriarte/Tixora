@@ -16,9 +16,9 @@ export async function takeSeatsTx(
   tierId: string,
   seats: number,
 ): Promise<void> {
-  const locked = await tx.$queryRaw<Array<{ total_quantity: number }>>`
-    SELECT total_quantity FROM ticket_tiers WHERE id = ${tierId} FOR UPDATE
-  `;
+  const locked = await tx.$queryRaw<Array<{ total_quantity: number }>>(
+    Prisma.sql`SELECT total_quantity FROM ticket_tiers WHERE id = ${tierId} FOR UPDATE`,
+  );
   if (!locked[0]) {
     throw new BadRequestException({
       message: 'This ticket type is no longer available. Please contact the organizer.',

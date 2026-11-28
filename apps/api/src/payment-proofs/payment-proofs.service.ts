@@ -43,11 +43,61 @@ export class PaymentProofsService {
   ) {}
 
   /** A released hold within the retention window can still take a (late) payment proof. */
-  private async latePaymentOpen(registrationId: string): Promise<boolean> {
-    const facts = await readLatePaymentFacts(this.prisma as any, registrationId);
+  private async latePaymentOpen(registrationId: string, client: unknown = this.prisma): Promise<boolean> {
+    const facts = await readLatePaymentFacts(client as any, registrationId);
     if (!facts) return false;
     const hours = this.config?.get<number>('guestHold.unpaidRetentionHours') ?? 72;
     return latePaymentWindowOpen(facts, hours);
+  }
+
+  /**
+   * Late payment, re-checked under the registration row lock: the window (the 72 h cleanup may
+   * have just deleted the details), the sale window and event, and no newer active order for the
+   * same attendee emails (the buyer may have started again). Throws a plain error when refused.
+   */
+  private async assertLatePaymentStillValidTx(tx: Prisma.TransactionClient, registrationId: string) {
+    if (!(await this.latePaymentOpen(registrationId, tx))) throw holdExpiredError();
+    const order = await tx.registration.findUnique({
+      where: { id: registrationId },
+      select: {
+        eventId: true,
+        tier: { select: { saleEndsAt: true } },
+        event: { select: { status: true, startsAt: true } },
+        attendees: { select: { email: true } },
+      },
+    });
+    const now = new Date();
+    if (
+      !order ||
+      (order.tier?.saleEndsAt && order.tier.saleEndsAt.getTime() < now.getTime()) ||
+      !['on_sale', 'sold_out'].includes(String(order.event.status)) ||
+      order.event.startsAt.getTime() < now.getTime()
+    ) {
+      throw new BadRequestException({
+        message:
+          'Sales for these tickets have closed, so this order can no longer be reopened. If you already paid, please message the organizer with your reference number and payment receipt.',
+        code: 'HOLD_EXPIRED',
+      });
+    }
+    const emails = [...new Set(order.attendees.map((a) => a.email?.trim().toLowerCase()).filter((e): e is string => Boolean(e)))];
+    if (emails.length > 0) {
+      const newer = await tx.registration.findFirst({
+        where: {
+          id: { not: registrationId },
+          eventId: order.eventId,
+          status: { in: ['pending_payment', 'proof_submitted', 'pending_approval', 'verified'] },
+          attendees: { some: { email: { in: emails } } },
+        },
+        select: { id: true },
+      });
+      if (newer) {
+        throw new BadRequestException({
+          message:
+            'You already have a newer order for this event, so this one cannot be reopened. Please upload your payment on the newer order, or message the organizer with both reference numbers.',
+          code: 'NEWER_ORDER_EXISTS',
+        });
+      }
+    }
   }
 
   async create(
@@ -136,6 +186,9 @@ export class PaymentProofsService {
         }
         if (current.status === 'rejected') {
           await this.optionalInclusions?.assertReservationsCanResubmitTx(tx, registrationId);
+        }
+        if (current.status === 'cancelled') {
+          await this.assertLatePaymentStillValidTx(tx, registrationId);
         }
         // A rejected or released order no longer counts against the tier, so coming back into
         // review must take its seats again, under the same lock and rule as a new registration.
@@ -287,7 +340,8 @@ export class PaymentProofsService {
       this.logger.warn({
         msg: 'Could not send the submission email after a details-first upload',
         registrationId,
-        err: err instanceof Error ? err.message : String(err),
+        // Only the error type: a provider message can contain the recipient address.
+        errType: err instanceof Error ? err.name : 'Error',
       });
     }
   }

@@ -88,7 +88,8 @@ export async function readLatePaymentFacts(
     select: {
       status: true,
       holdExpiresAt: true,
-      _count: { select: { proofs: true, attendees: true } },
+      // Only attendees that still carry an email count: anonymised rows (72 h rule) do not.
+      _count: { select: { proofs: true, attendees: { where: { email: { not: null } } } } },
       lineItems: { where: { kind: 'inclusion' }, select: { id: true } },
     },
   });

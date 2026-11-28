@@ -144,10 +144,20 @@ export default function MyEventsPage() {
 
   // Guest orders placed with this account's email (before signing up, or in another browser)
   // are attached on arrival, then both lists are read again. Once per visit.
+  const [foundOrders, setFoundOrders] = useState(0);
   useEffect(() => {
+    // Once per browser session (not on every visit), so the server's rate limit stays free for
+    // the order pages that really need it.
+    try {
+      if (window.sessionStorage.getItem('axon_guest_claim_done') === '1') return;
+      window.sessionStorage.setItem('axon_guest_claim_done', '1');
+    } catch {
+      // Storage blocked: ask anyway.
+    }
     let active = true;
-    void claimGuestOrders().then((claimed) => {
-      if (!active || claimed.length === 0) return;
+    void claimGuestOrders().then(({ ids }) => {
+      if (!active || ids.length === 0) return;
+      setFoundOrders(ids.length);
       void refetchRegistrations();
       void refetchTickets();
     });
@@ -181,6 +191,12 @@ export default function MyEventsPage() {
             <h1 className="axon-display text-4xl text-[#1a0533] sm:text-5xl">My Events</h1>
             <p className="mt-2 text-sm text-[#6b5b8a]">Your tickets and registration history, all in one place.</p>
           </header>
+          {foundOrders > 0 && (
+            <p role="status" data-testid="found-guest-orders" className="mb-6 rounded-xl border border-emerald-200 bg-emerald-50 px-4 py-3 text-sm text-emerald-900">
+              We found {foundOrders === 1 ? 'an order' : `${foundOrders} orders`} you placed as a guest with this email and
+              added {foundOrders === 1 ? 'it' : 'them'} to your account.
+            </p>
+          )}
 
           {/* Segmented control */}
           <div role="tablist" aria-label="My events tabs" className="mb-7 inline-flex rounded-[40px] border border-[#e4dcf4] bg-white p-1">

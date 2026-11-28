@@ -56,15 +56,18 @@ function makeService(config: Record<string, unknown> = {}) {
       updateMany: jest.fn().mockResolvedValue({ count: 1 }),
     },
     user: { findUnique: jest.fn() },
-    auditLog: { findFirst: jest.fn().mockResolvedValue(null) },
+    auditLog: { findFirst: jest.fn().mockResolvedValue(null), findMany: jest.fn().mockResolvedValue([]) },
+    $transaction: jest.fn(),
   };
+  // The owner change and its audit run in one transaction; the fake runs it on the same mocks.
+  prisma.$transaction.mockImplementation((callback: (tx: typeof prisma) => Promise<unknown>) => callback(prisma));
   const email = {
     sendOtpEmail: jest.fn().mockResolvedValue(true),
     sendGuestDetailsSavedEmail: jest.fn().mockResolvedValue(true),
     sendOwnershipLinkEmail: jest.fn().mockResolvedValue(true),
     sendRegistrationSubmittedEmail: jest.fn().mockResolvedValue(undefined),
   };
-  const audit = { log: jest.fn().mockResolvedValue(undefined) };
+  const audit = { log: jest.fn().mockResolvedValue(undefined), logWith: jest.fn().mockResolvedValue(undefined) };
   const service = new RegistrationsService(
     prisma as never,
     email as never,
@@ -247,7 +250,10 @@ describe('confirmGuestCheckout before payment (details-first)', () => {
     );
     // The resume link works, i.e. it is a valid signed token for this order.
     const url = (ctx.email.sendGuestDetailsSavedEmail.mock.calls[0][1] as { resumeUrl: string }).resumeUrl;
-    expect(ctx.guest.service.verifyResumeToken(url.split('#t=')[1])?.registrationId).toBe(REG);
+    const verified = ctx.guest.service.verifyResumeToken(url.split('#t=')[1]);
+    expect(verified?.registrationId).toBe(REG);
+    // The link outlives the hold by the 72-hour window, so a late payer can still open it.
+    expect(verified?.expiresAt).toEqual(new Date(newDeadline.getTime() + 72 * 3_600_000));
   });
 
   it('refuses before touching the code when the hold has run out', async () => {
@@ -276,13 +282,17 @@ describe('claimGuestOrdersByEmail', () => {
     expect(prisma.registration.findMany).not.toHaveBeenCalled();
   });
 
+  const lead = (email: string) => [{ email }];
+  const proven = (...ids: string[]) => ids.map((registrationId) => ({ registrationId }));
+
   it('attaches unowned orders whose lead email is the account email, conditionally, and audits each', async () => {
     const { service, prisma, audit } = makeService();
     prisma.user.findUnique.mockResolvedValue({ email: 'Buyer@Example.com ', isVerified: true });
     prisma.registration.findMany.mockResolvedValue([
-      { id: 'reg-a', referenceNumber: 'AX-A', status: 'rejected' },
-      { id: 'reg-b', referenceNumber: 'AX-B', status: 'proof_submitted' },
+      { id: 'reg-a', referenceNumber: 'AX-A', status: 'rejected', attendees: lead(EMAIL) },
+      { id: 'reg-b', referenceNumber: 'AX-B', status: 'proof_submitted', attendees: lead(EMAIL) },
     ]);
+    prisma.auditLog.findMany.mockResolvedValue(proven('reg-a', 'reg-b'));
     prisma.registration.updateMany
       .mockResolvedValueOnce({ count: 1 })
       .mockResolvedValueOnce({ count: 0 }); // reg-b was claimed by someone else a moment ago
@@ -292,26 +302,34 @@ describe('claimGuestOrdersByEmail', () => {
     expect(result.claimed).toEqual([{ id: 'reg-a', referenceNumber: 'AX-A' }]);
     const query = prisma.registration.findMany.mock.calls[0][0];
     expect(query.where.userId).toBeNull();
-    expect(query.where.attendees).toEqual({
-      some: { isLead: true, email: { equals: 'buyer@example.com', mode: 'insensitive' } },
+    // Exact match only: never ILIKE, where "_" and "%" are wildcards.
+    expect(query.where.attendees).toEqual({ some: { isLead: true, email: { equals: 'buyer@example.com' } } });
+    expect(JSON.stringify(query.where)).not.toContain('insensitive');
+    expect(prisma.auditLog.findMany.mock.calls[0][0].where).toEqual({
+      registrationId: { in: ['reg-a', 'reg-b'] },
+      action: 'GUEST_REGISTRATION_CONFIRMED',
     });
     expect(prisma.registration.updateMany.mock.calls[0][0]).toEqual({
       where: { id: 'reg-a', userId: null },
       data: expect.objectContaining({ userId: 'user-1', guestAccessTokenHash: null, accountConsent: true }),
     });
-    expect(audit.log).toHaveBeenCalledTimes(1);
-    expect(audit.log).toHaveBeenCalledWith(
+    expect(audit.logWith).toHaveBeenCalledTimes(1);
+    expect(audit.logWith).toHaveBeenCalledWith(
+      expect.anything(),
       expect.objectContaining({ action: 'REGISTRATION_CLAIMED_BY_EMAIL', registrationId: 'reg-a', performedById: 'user-1' }),
     );
+    // Never auto-claims an unpaid hold (a guest tab may still be mid-checkout).
+    expect(query.where.status.in).not.toContain('pending_payment');
   });
 
   it('claims a released order only while a late payment is still possible', async () => {
     const { service, prisma } = makeService();
     prisma.user.findUnique.mockResolvedValue({ email: EMAIL, isVerified: true });
     prisma.registration.findMany.mockResolvedValue([
-      { id: 'reg-late', referenceNumber: 'AX-L', status: 'cancelled' },
-      { id: 'reg-gone', referenceNumber: 'AX-G', status: 'cancelled' },
+      { id: 'reg-late', referenceNumber: 'AX-L', status: 'cancelled', attendees: lead(EMAIL) },
+      { id: 'reg-gone', referenceNumber: 'AX-G', status: 'cancelled', attendees: lead(EMAIL) },
     ]);
+    prisma.auditLog.findMany.mockResolvedValue(proven('reg-late', 'reg-gone'));
     prisma.registration.findUnique.mockImplementation(async ({ where }: { where: { id: string } }) => ({
       status: 'cancelled',
       holdExpiresAt: where.id === 'reg-late' ? new Date(NOW.getTime() - 3_600_000) : new Date(NOW.getTime() - 100 * 3_600_000),
@@ -322,6 +340,43 @@ describe('claimGuestOrdersByEmail', () => {
 
     const result = await service.claimGuestOrdersByEmail('user-1');
     expect(result.claimed).toEqual([{ id: 'reg-late', referenceNumber: 'AX-L' }]);
+  });
+
+  it('skips an order when the account already has another active registration for that event', async () => {
+    const { service, prisma } = makeService();
+    prisma.user.findUnique.mockResolvedValue({ email: EMAIL, isVerified: true });
+    prisma.registration.findMany.mockResolvedValue([
+      { id: 'reg-a', eventId: 'event-1', referenceNumber: 'AX-A', status: 'rejected', attendees: lead(EMAIL) },
+    ]);
+    prisma.auditLog.findMany.mockResolvedValue(proven('reg-a'));
+    prisma.registration.findFirst.mockResolvedValue({ id: 'member-order' });
+    await expect(service.claimGuestOrdersByEmail('user-1')).resolves.toEqual({ claimed: [] });
+    expect(prisma.registration.updateMany).not.toHaveBeenCalled();
+  });
+
+  it('never claims a look-alike address (security review: "_" must not act as a wildcard)', async () => {
+    const { service, prisma } = makeService();
+    prisma.user.findUnique.mockResolvedValue({ email: 'maria_santos@example.com', isVerified: true });
+    // Even if the database returned a near match, the exact check in code refuses it.
+    prisma.registration.findMany.mockResolvedValue([
+      { id: 'reg-victim', referenceNumber: 'AX-V', status: 'verified', attendees: lead('maria.santos@example.com') },
+    ]);
+    prisma.auditLog.findMany.mockResolvedValue(proven('reg-victim'));
+    await expect(service.claimGuestOrdersByEmail('attacker')).resolves.toEqual({ claimed: [] });
+    expect(prisma.registration.updateMany).not.toHaveBeenCalled();
+  });
+
+  it('never claims an order whose lead email was not proven with the guest code (walk-in, legacy path)', async () => {
+    const { service, prisma } = makeService();
+    prisma.user.findUnique.mockResolvedValue({ email: EMAIL, isVerified: true });
+    prisma.registration.findMany.mockResolvedValue([
+      { id: 'reg-onsite', referenceNumber: 'AX-O', status: 'verified', attendees: lead(EMAIL) },
+      { id: 'reg-code', referenceNumber: 'AX-C', status: 'pending_approval', attendees: lead(EMAIL) },
+    ]);
+    prisma.auditLog.findMany.mockResolvedValue(proven('reg-code'));
+    const result = await service.claimGuestOrdersByEmail('user-1');
+    expect(result.claimed).toEqual([{ id: 'reg-code', referenceNumber: 'AX-C' }]);
+    expect(prisma.registration.updateMany).toHaveBeenCalledTimes(1);
   });
 });
 
@@ -359,6 +414,24 @@ describe('sendOwnershipLink', () => {
     expect(audit.log).toHaveBeenCalledWith(
       expect.objectContaining({ action: 'REGISTRATION_OWNERSHIP_LINK_SENT', metadata: { recipientDomain: 'example.com' } }),
     );
+  });
+
+  it('sends only to the email on the order unless a platform admin sends it elsewhere', async () => {
+    const organizer = makeService();
+    guestOrder(organizer.prisma, { attendees: [{ email: 'lead@example.com' }] });
+    await expect(organizer.service.sendOwnershipLink(REG, 'organizer-1', 'someone-else@example.com')).rejects.toThrow(
+      "This order's email is different",
+    );
+    expect(organizer.email.sendOwnershipLinkEmail).not.toHaveBeenCalled();
+    await expect(organizer.service.sendOwnershipLink(REG, 'organizer-1', 'Lead@Example.com')).resolves.toMatchObject({
+      message: 'Link sent',
+    });
+
+    const admin = makeService();
+    guestOrder(admin.prisma, { attendees: [{ email: 'lead@example.com' }] });
+    await expect(admin.service.sendOwnershipLink(REG, 'admin-1', 'corrected@example.com', true)).resolves.toMatchObject({
+      message: 'Link sent',
+    });
   });
 
   it('replaces an earlier link for the same order', async () => {
@@ -418,7 +491,7 @@ describe('claimByOwnershipLink', () => {
 
   it('attaches the order when the signed-in email matches, once', async () => {
     const ctx = await linked();
-    ctx.prisma.user.findUnique.mockResolvedValue({ email: 'BUYER@example.com' });
+    ctx.prisma.user.findUnique.mockResolvedValue({ email: 'BUYER@example.com', isVerified: true });
     ctx.prisma.registration.findUnique.mockResolvedValue({
       id: REG,
       userId: null,
@@ -433,18 +506,25 @@ describe('claimByOwnershipLink', () => {
       where: { id: REG, userId: null },
       data: expect.objectContaining({ userId: 'user-1', guestAccessTokenHash: null }),
     });
-    expect(ctx.audit.log).toHaveBeenCalledWith(expect.objectContaining({ action: 'REGISTRATION_OWNERSHIP_LINK_CLAIMED' }));
+    expect(ctx.audit.logWith).toHaveBeenCalledWith(expect.anything(), expect.objectContaining({ action: 'REGISTRATION_OWNERSHIP_LINK_CLAIMED' }));
     // Single use.
     await expect(ctx.service.claimByOwnershipLink(ctx.token, 'user-1')).rejects.toBeInstanceOf(NotFoundException);
   });
 
   it('refuses a different email without using up the link', async () => {
     const ctx = await linked();
-    ctx.prisma.user.findUnique.mockResolvedValue({ email: 'someone-else@example.com' });
+    ctx.prisma.user.findUnique.mockResolvedValue({ email: 'someone-else@example.com', isVerified: true });
     await expect(ctx.service.claimByOwnershipLink(ctx.token, 'user-2')).rejects.toMatchObject({
       response: expect.objectContaining({ code: 'OWNERSHIP_LINK_EMAIL_MISMATCH' }),
     });
     expect(ctx.prisma.registration.updateMany).not.toHaveBeenCalled();
+    expect(ctx.redis.store.has(`ownership-link:${sha(ctx.token)}`)).toBe(true);
+  });
+
+  it('refuses an unverified account without using up the link', async () => {
+    const ctx = await linked();
+    ctx.prisma.user.findUnique.mockResolvedValue({ email: EMAIL, isVerified: false });
+    await expect(ctx.service.claimByOwnershipLink(ctx.token, 'user-x')).rejects.toBeInstanceOf(NotFoundException);
     expect(ctx.redis.store.has(`ownership-link:${sha(ctx.token)}`)).toBe(true);
   });
 
@@ -456,7 +536,7 @@ describe('claimByOwnershipLink', () => {
 
   it('refuses an order that another account already owns', async () => {
     const ctx = await linked();
-    ctx.prisma.user.findUnique.mockResolvedValue({ email: EMAIL });
+    ctx.prisma.user.findUnique.mockResolvedValue({ email: EMAIL, isVerified: true });
     ctx.prisma.registration.findUnique.mockResolvedValue({
       id: REG,
       userId: 'someone-else',
@@ -486,8 +566,9 @@ describe('resumeGuest after the hold ran out', () => {
     });
     ctx.prisma.auditLog.findFirst.mockResolvedValue({ action: 'REGISTRATION_AUTO_CANCELLED', metadata: { reason } });
   }
-  const tokenFor = (ctx: ReturnType<typeof makeService>) =>
-    ctx.guest.service.signResumeToken(REG, new Date(NOW.getTime() + 3_600_000));
+  // Signed the way the details-saved email signs it: hold deadline + the 72-hour window.
+  const tokenFor = (ctx: ReturnType<typeof makeService>, hoursAgo = 2) =>
+    ctx.guest.service.signResumeToken(REG, new Date(NOW.getTime() - hoursAgo * 3_600_000 + 72 * 3_600_000));
 
   it('opens a released order inside the late-payment window (the page then offers the upload)', async () => {
     const ctx = makeService();
@@ -505,6 +586,43 @@ describe('resumeGuest after the hold ran out', () => {
 
     const old = makeService();
     released(old, 'Guest checkout hold expired', 80);
-    await expect(old.service.resumeGuest(tokenFor(old), '203.0.113.7')).rejects.toBeInstanceOf(NotFoundException);
+    // Its own link has run out by then too; with a still-valid signature the server also says no.
+    await expect(old.service.resumeGuest(tokenFor(old, 80), '203.0.113.7')).rejects.toBeInstanceOf(NotFoundException);
+    await expect(old.service.resumeGuest(tokenFor(old, 2), '203.0.113.7')).rejects.toBeInstanceOf(NotFoundException);
+  });
+});
+
+// ── Details saved while the cleanup releases the hold ───────────────────────
+
+describe('details-first save racing the hold cleanup', () => {
+  it('saves nothing onto a released order: the conditional write fails and the save is refused', async () => {
+    const { service, prisma } = makeService();
+    prisma.registration.findFirst.mockResolvedValue({
+      id: REG,
+      userId: null,
+      status: 'pending_payment', // read just before the cleanup ran
+      attendeeCount: 1,
+      attendees: [],
+      attendeesCompletedAt: null,
+      total: 550,
+      referenceNumber: 'AXN-2026-PILOT',
+      event: { id: 'event-pilot', title: 'Sample Event', slug: 'sample', eventType: 'standard', runningConfig: null, startsAt: new Date('2027-02-06T11:00:00.000Z') },
+    });
+    const tx = {
+      attendee: { createMany: jest.fn().mockResolvedValue({ count: 1 }) },
+      registration: { updateMany: jest.fn().mockResolvedValue({ count: 0 }), update: jest.fn() },
+    };
+    prisma.$transaction.mockImplementation((callback: (client: typeof tx) => Promise<unknown>) => callback(tx));
+    const save = (service as unknown as {
+      updateAttendeesForRegistration: (...args: unknown[]) => Promise<unknown>;
+    }).updateAttendeesForRegistration.bind(service);
+
+    await expect(
+      save(REG, null, { attendees: [{ email: EMAIL, firstName: 'Pat', lastName: 'Lee' }] }),
+    ).rejects.toThrow('no longer on hold');
+    expect(tx.registration.updateMany).toHaveBeenCalledWith(
+      expect.objectContaining({ where: expect.objectContaining({ status: 'pending_payment', holdExpiresAt: { gt: NOW } }) }),
+    );
+    expect(tx.registration.update).not.toHaveBeenCalled();
   });
 });

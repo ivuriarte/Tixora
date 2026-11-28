@@ -102,10 +102,14 @@ async function installApi(
     /** GET /registrations/:id answers 404 until a claim attaches the order. */
     ownedAfterClaim?: boolean;
     /** What POST /registrations/claim-ownership-link answers. */
-    ownershipClaim?: 'ok' | 'mismatch' | 'invalid';
+    ownershipClaim?: 'ok' | 'mismatch' | 'invalid' | 'taken' | 'error';
+    /** POST /registrations/claim-guest-orders fails (network or rate limit). */
+    claimFails?: boolean;
+    /** Holds the guest read back (ms), to prove nothing wrong flashes meanwhile. */
+    guestReadDelayMs?: number;
   } = {},
 ) {
-  const { detailsFirst = true, loggedIn = false, ownedAfterClaim = false, ownershipClaim = 'ok' } = options;
+  const { detailsFirst = true, loggedIn = false, ownedAfterClaim = false, ownershipClaim = 'ok', claimFails = false, guestReadDelayMs = 0 } = options;
   const order: OrderState = {
     status: 'pending_payment',
     attendees: [],
@@ -129,6 +133,7 @@ async function installApi(
     ownerReads: 0,
     ownershipClaims: [] as string[],
     claimed: false,
+    memberCreates: 0,
   };
   await page.route(API_PATTERN, async (route) => {
     const request = route.request();
@@ -150,7 +155,13 @@ async function installApi(
       return json(route, { ...snapshot(order), guestAccessToken: GUEST_TOKEN }, 201);
     }
     if (path.endsWith(`/registrations/guest/${REGISTRATION_ID}`) && method === 'GET') {
+      if (guestReadDelayMs) await new Promise((resolve) => setTimeout(resolve, guestReadDelayMs));
       return json(route, snapshot(order));
+    }
+    if (path.endsWith('/registrations/check') && method === 'GET') return json(route, { hasRegistration: false, registration: null });
+    if (path.endsWith('/registrations') && method === 'POST') {
+      seen.memberCreates += 1;
+      return json(route, snapshot(order), 201);
     }
     if (path.endsWith(`/registrations/guest/${REGISTRATION_ID}/check-duplicates`)) return json(route, { conflicts: [] });
     if (path.endsWith(`/registrations/guest/${REGISTRATION_ID}/request-confirmation-code`)) {
@@ -172,6 +183,7 @@ async function installApi(
     }
     if (path.endsWith('/registrations/claim-guest-orders') && method === 'POST') {
       seen.claims += 1;
+      if (claimFails) return json(route, { statusCode: 429, message: 'ThrottlerException: Too Many Requests' }, 429);
       if (ownedAfterClaim) {
         seen.claimed = true;
         return json(route, { claimed: [{ id: REGISTRATION_ID, referenceNumber: REFERENCE }] });
@@ -184,6 +196,8 @@ async function installApi(
         return json(route, { statusCode: 400, message: 'This link was sent to a different email address.', code: 'OWNERSHIP_LINK_EMAIL_MISMATCH' }, 400);
       }
       if (ownershipClaim === 'invalid') return json(route, { statusCode: 404, message: 'This link is no longer valid.' }, 404);
+      if (ownershipClaim === 'taken') return json(route, { statusCode: 409, message: 'This order is already linked to another account.' }, 409);
+      if (ownershipClaim === 'error') return route.abort('connectionreset');
       return json(route, { registrationId: REGISTRATION_ID, referenceNumber: REFERENCE, eventSlug: EVENT_SLUG });
     }
     if (path.endsWith(`/registrations/${REGISTRATION_ID}`) && method === 'GET') {
@@ -204,7 +218,7 @@ async function installApi(
 function expectNoUnexpectedErrors(diagnostics: BrowserDiagnostics) {
   expect(diagnostics.pageErrors, 'Unhandled page errors').toEqual([]);
   expect(diagnostics.serverErrors, 'HTTP 5xx responses').toEqual([]);
-  const unexpected = diagnostics.consoleErrors.filter((line) => !/status of (404|400)/.test(line));
+  const unexpected = diagnostics.consoleErrors.filter((line) => !/status of (404|400|409|429)|ERR_CONNECTION_RESET/.test(line));
   expect(unexpected, 'Browser console errors').toEqual([]);
 }
 
@@ -222,16 +236,14 @@ const guestToken = async (page: Page) =>
     window.sessionStorage.setItem(`axon_guest_registration_${id}`, token);
   }, [REGISTRATION_ID, GUEST_TOKEN]);
 
-test.describe('event page total (pure rule shared with the panel)', () => {
-  test('includes the flat service fee once per order, never on a free event', () => {
-    expect(orderTotal({ unitPrice: 500, qty: 1, platformFee: 50 })).toEqual({ subtotal: 500, fee: 50, total: 550 });
-    expect(orderTotal({ unitPrice: 500, qty: 2, platformFee: 50 })).toEqual({ subtotal: 1000, fee: 50, total: 1050 });
-    expect(orderTotal({ unitPrice: 500, qty: 1, platformFee: null })).toEqual({ subtotal: 500, fee: 50, total: 550 });
-    expect(orderTotal({ unitPrice: 500, qty: 1, isFree: true, platformFee: 50 })).toEqual({ subtotal: 500, fee: 0, total: 500 });
-    expect(orderTotal({ unitPrice: 0, qty: 1, platformFee: 0 })).toEqual({ subtotal: 0, fee: 0, total: 0 });
-    // Same as the server: a free ticket on a paid event still pays the event's fee.
-    expect(orderTotal({ unitPrice: 0, qty: 1, platformFee: 50 })).toEqual({ subtotal: 0, fee: 50, total: 50 });
-    expect(orderTotal({ unitPrice: 500, qty: Number.NaN, platformFee: 50 }).total).toBe(550);
+test.describe('event page total (display only: the fee comes from the API)', () => {
+  test('adds the server fee once per order and never invents one', () => {
+    expect(orderTotal({ unitPrice: 500, qty: 1, orderFee: 50 })).toEqual({ subtotal: 500, fee: 50, total: 550 });
+    expect(orderTotal({ unitPrice: 500, qty: 2, orderFee: 50 })).toEqual({ subtotal: 1000, fee: 50, total: 1050 });
+    expect(orderTotal({ unitPrice: 500, qty: 1, orderFee: 0 })).toEqual({ subtotal: 500, fee: 0, total: 500 });
+    // No server fee (older API): no total is claimed, the page says the fee comes next.
+    expect(orderTotal({ unitPrice: 500, qty: 1 })).toEqual({ subtotal: 500, fee: null, total: null });
+    expect(orderTotal({ unitPrice: 500, qty: Number.NaN, orderFee: 50 }).total).toBe(550);
   });
 });
 
@@ -271,6 +283,25 @@ test.describe('details-first checkout (pilot)', () => {
     await expect(page).toHaveURL(/register\/complete\?.*scenario=guest/);
     expect(seen.uploads).toBe(1);
     expectNoUnexpectedErrors(diagnostics);
+  });
+
+  test('nothing wrong flashes while the reservation loads (no "Payment proof received", no account choice)', async ({ page }) => {
+    await installApi(page, { detailsFirst: true, guestReadDelayMs: 2500 });
+    await page.goto(`/events/${EVENT_SLUG}/register?tierId=${TIER_ID}&qty=1`);
+    await expect(page.getByText('Opening your reservation…')).toBeVisible();
+    await expect(page.getByRole('heading', { name: 'Payment proof received' })).toHaveCount(0);
+    await expect(page.getByRole('heading', { name: 'Choose how to continue' })).toHaveCount(0);
+    await expect(page.getByLabel('Email *', { exact: true })).toBeVisible();
+    // The summary strip shows the server total (fee included), never the ticket price alone.
+    await expect(page.getByText('₱550.00 total').or(page.getByText('₱550 total'))).toBeVisible();
+  });
+
+  test('UAT-15: a buyer signed in before checkout on a pilot event keeps the payment-first checkout', async ({ page }) => {
+    const { seen } = await installApi(page, { detailsFirst: true, loggedIn: true, order: { status: 'pending_payment' } });
+    await page.goto(`/events/${EVENT_SLUG}/register?tierId=${TIER_ID}&qty=1`);
+    await expect(page).toHaveURL(new RegExp(`/register/payment/${REGISTRATION_ID}$`));
+    expect(seen.memberCreates).toBe(1);
+    expect(seen.intents).toBe(0);
   });
 
   test('an event outside the pilot keeps today\'s payment-first checkout', async ({ page }) => {
@@ -357,6 +388,13 @@ test.describe('order page for a signed-in buyer', () => {
     await page.waitForURL(/\/auth\/(login|access)\?redirect=/);
   });
 
+  test('a failed claim (rate limit or network) offers Try again, never "not on this account"', async ({ page }) => {
+    await installApi(page, { loggedIn: true, claimFails: true });
+    await page.goto(`/registrations/${REGISTRATION_ID}`);
+    await expect(page.getByRole('button', { name: 'Try again' })).toBeVisible();
+    await expect(page.getByTestId('order-not-on-account')).toHaveCount(0);
+  });
+
   test('a paid order without attendee details asks for them, with a link to the details step', async ({ page }) => {
     await installApi(page, {
       loggedIn: true,
@@ -399,6 +437,18 @@ test.describe('organizer ownership link (/claim-order)', () => {
     await expect(page.getByTestId('claim-other-email')).toBeVisible();
   });
 
+  test('an order already on another account says so; a network failure offers Try again', async ({ page }) => {
+    await installApi(page, { loggedIn: true, ownershipClaim: 'taken' });
+    await page.goto(`/claim-order#t=${TOKEN}`);
+    await expect(page.getByTestId('claim-taken')).toContainText("Don't pay again");
+
+    const other = await page.context().newPage();
+    await installApi(other, { loggedIn: true, ownershipClaim: 'error' });
+    await other.goto(`/claim-order#t=${TOKEN}`);
+    await expect(other.getByTestId('claim-retry')).toContainText('Your link still works');
+    await other.close();
+  });
+
   test('a used or expired link says so; a link without its secret says it looks incomplete', async ({ page }) => {
     await installApi(page, { loggedIn: true, ownershipClaim: 'invalid' });
     await page.goto(`/claim-order#t=${TOKEN}`);
@@ -406,5 +456,19 @@ test.describe('organizer ownership link (/claim-order)', () => {
 
     await page.goto('/claim-order');
     await expect(page.getByTestId('claim-invalid')).toContainText('looks incomplete');
+  });
+});
+
+test.describe('My Events', () => {
+  test('tells the buyer when guest orders placed with their email were added to the account', async ({ page }) => {
+    const { seen } = await installApi(page, { loggedIn: true, ownedAfterClaim: true, order: { status: 'pending_approval' } });
+    await page.goto('/account/tickets');
+    await expect(page.getByTestId('found-guest-orders')).toContainText('We found an order you placed as a guest');
+    expect(seen.claims).toBe(1);
+    // Once per visit: going back to the page does not ask again.
+    await page.reload();
+    await expect(page.getByRole('heading', { name: 'My Events' })).toBeVisible();
+    await page.waitForTimeout(500);
+    expect(seen.claims).toBe(1);
   });
 });

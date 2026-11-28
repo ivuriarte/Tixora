@@ -187,7 +187,7 @@ export default function ResumePage() {
               <p className="font-semibold">Welcome back.</p>
             </div>
             {nextHref && (
-              <SlowHandoff message="Taking you to your order…" continueHref={nextHref} continueLabel="Continue" />
+              <SlowHandoff message="Taking you to your order…" continueHref={nextHref} refreshHref={nextHref} continueLabel="Continue" />
             )}
           </div>
         )}

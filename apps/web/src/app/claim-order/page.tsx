@@ -7,6 +7,7 @@ import { readApiFailure } from '@/lib/guestHold';
 import { useAuthStore } from '@/store/auth.store';
 import { ScreenSkeleton } from '@/components/ScreenState';
 import SlowHandoff from '@/components/SlowHandoff';
+import { signOutEverywhere } from '@/lib/signOut';
 
 type ClaimState = 'loading' | 'signin' | 'claiming' | 'done' | 'invalid' | 'incomplete' | 'mismatch' | 'taken' | 'retry';
 
@@ -42,7 +43,8 @@ function forgetToken() {
  */
 export default function ClaimOrderPage() {
   const router = useRouter();
-  const { isAuthenticated, isHydrating, user, logout } = useAuthStore();
+  const { isAuthenticated, isHydrating, user } = useAuthStore();
+  const headingRef = useRef<HTMLDivElement>(null);
   const [state, setState] = useState<ClaimState>('loading');
   const [target, setTarget] = useState<{ registrationId: string; referenceNumber: string } | null>(null);
   const token = useRef<string | null>(null);
@@ -88,11 +90,15 @@ export default function ClaimOrderPage() {
     void claim();
   }, [claim, isAuthenticated, isHydrating]);
 
+  useEffect(() => {
+    if (state !== 'loading' && state !== 'claiming') headingRef.current?.focus();
+  }, [state]);
+
   const signIn = () => router.push(`/auth/login?redirect=${encodeURIComponent('/claim-order')}`);
 
   const card = (title: string, body: React.ReactNode, actions?: React.ReactNode, testId?: string) => (
     <section className="rounded-2xl border border-gray-200 bg-white p-6 text-left" data-testid={testId}>
-      <h1 className="text-xl font-bold text-gray-900">{title}</h1>
+      <h2 className="text-xl font-bold text-gray-900">{title}</h2>
       <div className="mt-3 space-y-3 text-base leading-relaxed text-gray-700">{body}</div>
       {actions && <div className="mt-5 flex flex-col gap-2 sm:flex-row">{actions}</div>}
     </section>
@@ -115,7 +121,7 @@ export default function ClaimOrderPage() {
         <p>The organizer sent you this link so you can open your order on any phone or browser.</p>
         <p>
           Sign in with <strong>the email address that received this link</strong>. We send a short code to that inbox. If
-          you don&apos;t have an account yet, this creates one, and your order is added to it.
+          you don&apos;t have an account yet, you&apos;ll create one there, and your order is added to it.
         </p>
       </>,
       <button type="button" onClick={signIn} className={primary} data-testid="claim-sign-in">
@@ -129,6 +135,7 @@ export default function ClaimOrderPage() {
         redirect
         message={`Order ${target.referenceNumber} is now on your account. Opening it…`}
         continueHref={`/registrations/${target.registrationId}`}
+        refreshHref={`/registrations/${target.registrationId}`}
         continueLabel="Open my order"
       />
     );
@@ -147,8 +154,8 @@ export default function ClaimOrderPage() {
         type="button"
         data-testid="claim-other-email"
         className={primary}
-        onClick={() => {
-          logout();
+        onClick={async () => {
+          await signOutEverywhere();
           signIn();
         }}
       >
@@ -192,7 +199,10 @@ export default function ClaimOrderPage() {
 
   return (
     <main className="min-h-screen bg-gray-50 py-10">
-      <div className="mx-auto max-w-lg px-4">{content}</div>
+      <h1 className="sr-only">Open your order</h1>
+      <div className="mx-auto max-w-lg px-4 outline-none" ref={headingRef} tabIndex={-1} aria-label="Order status">
+        {content}
+      </div>
     </main>
   );
 }

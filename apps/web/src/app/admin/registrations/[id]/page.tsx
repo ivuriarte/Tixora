@@ -471,13 +471,18 @@ export default function AdminRegistrationDetailPage() {
           onCancel={() => setReleaseOpen(false)}
         />
 
-        {!reg.userId && (
+        {!reg.userId && reg.status !== 'cancelled' && (
           <div className="bg-white border border-gray-200 rounded-2xl p-5 space-y-3" data-testid="ownership-link-card">
             <h2 className="font-semibold text-gray-900">Buyer can&apos;t open this order?</h2>
             <p className="text-sm text-gray-600">
               This is a guest order, so no account owns it. If the buyer contacts you and you have checked the payment and
               who they are, send them a one-time link. They sign in with that email and the order is added to their
               account, so they can finish anything that is missing. The link expires in 72 hours.
+            </p>
+            <p className="text-sm text-gray-600">
+              {reg.attendees.find((a) => a.isLead)?.email
+                ? 'Send it to the email on the order. To use a different address (for example a typo in the order), ask Axon support.'
+                : 'This order has no email yet. Use the email the buyer gives you.'}
             </p>
             <form
               className="flex flex-col gap-2 sm:flex-row"
@@ -493,7 +498,7 @@ export default function AdminRegistrationDetailPage() {
                 required
                 autoComplete="off"
                 value={ownerEmail}
-                placeholder={reg.attendees.find((a) => a.isLead)?.email ?? 'buyer@example.com'}
+                placeholder="Buyer's email address"
                 onChange={(event) => setOwnerEmail(event.target.value)}
                 className="min-h-[44px] flex-1 rounded-lg border border-gray-300 px-3 py-2 text-sm"
               />

@@ -449,8 +449,6 @@ export default async function EventPage({
               gcashNumber={event.gcashNumber ?? null}
               paymentMethods={event.paymentMethods ?? null}
               disabled={isPreview || isSoldOut || isCancelled}
-              isFree={Boolean(event.isFree)}
-              platformFee={event.platformFee ?? null}
               guestDetailsFirst={Boolean(event.guestDetailsFirst)}
             />
             </div>

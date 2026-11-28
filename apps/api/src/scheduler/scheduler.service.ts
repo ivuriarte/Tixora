@@ -583,7 +583,9 @@ export class SchedulerService {
       }
       try {
         await this.prisma.$transaction(async (tx) => {
-          // Re-checked under the transaction: a late proof may have just reopened this order.
+          // Lock the row first (the proof upload locks it too), then re-check: a late proof may
+          // have just reopened this order, and it must win or wait, never be anonymised under.
+          await tx.$queryRaw(Prisma.sql`SELECT id FROM registrations WHERE id = ${registration.id} FOR UPDATE`);
           const current = await tx.registration.findUnique({
             where: { id: registration.id },
             select: { status: true, userId: true, _count: { select: { proofs: true } } },

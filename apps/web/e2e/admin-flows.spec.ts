@@ -1189,6 +1189,28 @@ test.describe('Guest order recovery: organizer ownership link', () => {
     expect(sent).toEqual([{ email: 'pat@example.com' }]);
   });
 
+  test('Cancel in the confirm dialog sends nothing; a released order shows no card', async ({ adminPage: page }) => {
+    let sends = 0;
+    await page.route(`**/api/v1/admin/registrations/${REG_ID}`, (route) => fulfil(route, guestOrder(null)));
+    await page.route(`**/api/v1/admin/registrations/${REG_ID}/ownership-link`, (route) => {
+      sends += 1;
+      return fulfil(route, { message: 'Link sent', expiresInHours: 72 });
+    });
+    await gotoAdmin(page, `/admin/registrations/${REG_ID}`);
+    const card = page.getByTestId('ownership-link-card');
+    await expect(card).toContainText('Send it to the email on the order');
+    await card.getByLabel("Buyer's email").fill('pat@example.com');
+    await card.getByRole('button', { name: 'Send ownership link' }).click();
+    await page.getByRole('button', { name: 'Cancel', exact: true }).click();
+    expect(sends).toBe(0);
+
+    await page.unroute(`**/api/v1/admin/registrations/${REG_ID}`);
+    await page.route(`**/api/v1/admin/registrations/${REG_ID}`, (route) => fulfil(route, { ...guestOrder(null), status: 'cancelled' }));
+    await page.reload();
+    await expect(page.getByText('AXN-2026-LINKQA')).toBeVisible();
+    await expect(page.getByTestId('ownership-link-card')).toHaveCount(0);
+  });
+
   test('an order that already has an owner shows no link card', async ({ adminPage: page }) => {
     await page.route(`**/api/v1/admin/registrations/${REG_ID}`, (route) => fulfil(route, guestOrder('user-1')));
     await gotoAdmin(page, `/admin/registrations/${REG_ID}`);

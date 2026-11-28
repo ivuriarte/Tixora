@@ -18,6 +18,7 @@ import ReservationEndState from '@/components/guest-hold/ReservationEndState';
 import { claimGuestOrder } from '@/lib/guestOrderClaim';
 import { readApiFailure } from '@/lib/guestHold';
 import { useAuthStore } from '@/store/auth.store';
+import { signOutEverywhere } from '@/lib/signOut';
 
 /** Fields of the order this page reads beyond the shared Registration type. */
 type OrderView = Registration & {
@@ -54,7 +55,6 @@ export default function RegistrationDetailPage() {
   // The order exists for someone else (or under another email): not a "not found" dead end.
   const [notOnAccount, setNotOnAccount] = useState(false);
   const signedInEmail = useAuthStore((state) => state.user?.email ?? null);
-  const logout = useAuthStore((state) => state.logout);
   const [cancelling, setCancelling] = useState(false);
   const [profileNudgeDismissed, setProfileNudgeDismissed] = useState(false);
   const [profileIncomplete, setProfileIncomplete] = useState(false);
@@ -76,7 +76,12 @@ export default function RegistrationDetailPage() {
       if (readApiFailure(err).status === 404) {
         // A guest order made with this account's email (for example from a rejection email) is
         // attached to the account first, then read again.
-        if (await claimGuestOrder(id)) {
+        const claim = await claimGuestOrder(id);
+        if (claim === 'failed') {
+          setError('We could not load your order. Check your connection and try again.');
+          return null;
+        }
+        if (claim === 'claimed') {
           try {
             const next = await read();
             setReg(next);
@@ -237,8 +242,8 @@ export default function RegistrationDetailPage() {
               <button
                 type="button"
                 data-testid="sign-in-other-email"
-                onClick={() => {
-                  logout();
+                onClick={async () => {
+                  await signOutEverywhere();
                   router.push(`/auth/login?redirect=${encodeURIComponent(`/registrations/${id}`)}`);
                 }}
                 className="axon-pill min-h-[44px] bg-primary text-xs text-white"
@@ -347,9 +352,9 @@ export default function RegistrationDetailPage() {
               <p className="text-sm text-gray-500 mt-0.5">{reg.event.title}</p>
             </div>
             <span
-              className={`shrink-0 text-xs font-medium px-3 py-1.5 rounded-full ${detailsMissing ? 'bg-amber-100 text-amber-800' : STATUS_COLORS[reg.status]}`}
+              className={`shrink-0 text-xs font-medium px-3 py-1.5 rounded-full ${detailsMissing || latePayment ? 'bg-amber-100 text-amber-800' : STATUS_COLORS[reg.status]}`}
             >
-              {detailsMissing ? 'Details needed' : STATUS_LABELS[reg.status]}
+              {detailsMissing ? 'Details needed' : latePayment ? 'Hold ended: payment still possible' : STATUS_LABELS[reg.status]}
             </span>
           </div>
         </div>

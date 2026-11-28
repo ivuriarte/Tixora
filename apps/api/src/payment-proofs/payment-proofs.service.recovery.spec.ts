@@ -20,6 +20,12 @@ function fixture(options: {
   lastEnd?: { action: string; metadata: unknown } | null;
   holdExpiredHoursAgo?: number;
   attendees?: number;
+  /** Late-payment re-check under the lock: the sale window, event and newer orders. */
+  saleEndsAt?: Date | null;
+  eventStatus?: string;
+  newerOrder?: boolean;
+  /** Late-payment facts as seen INSIDE the transaction (the cleanup may have just run). */
+  factsInsideTx?: { attendees: number };
 }) {
   const registration = {
     id: 'registration-1',
@@ -53,12 +59,26 @@ function fixture(options: {
     },
     registration: {
       update: jest.fn().mockResolvedValue({}),
-      findUnique: jest.fn().mockResolvedValue({
-        status: options.status,
-        attendeesCompletedAt: options.attendeesCompletedAt ?? null,
+      findUnique: jest.fn().mockImplementation(async (args: { select?: Record<string, unknown> }) => {
+        if (args.select && '_count' in args.select) {
+          return options.factsInsideTx
+            ? { ...lateFacts, _count: { proofs: 0, attendees: options.factsInsideTx.attendees } }
+            : lateFacts;
+        }
+        if (args.select && 'tier' in args.select) {
+          return {
+            eventId: 'event-1',
+            tier: { saleEndsAt: options.saleEndsAt ?? null },
+            event: { status: options.eventStatus ?? 'on_sale', startsAt: new Date(NOW.getTime() + 30 * 86_400_000) },
+            attendees: [{ email: 'lead@example.com' }],
+          };
+        }
+        return { status: options.status, attendeesCompletedAt: options.attendeesCompletedAt ?? null };
       }),
+      findFirst: jest.fn().mockResolvedValue(options.newerOrder ? { id: 'newer' } : null),
       aggregate: jest.fn().mockResolvedValue({ _sum: { attendeeCount: options.occupied ?? 0 } }),
     },
+    auditLog: { findFirst: jest.fn().mockResolvedValue(options.lastEnd ?? null) },
     ticket: { count: jest.fn().mockResolvedValue(0) },
     ticketTier: { update: jest.fn().mockResolvedValue({}) },
   };
@@ -153,6 +173,26 @@ describe('late proof after the hold expired', () => {
     await expect(attempt).rejects.toBeInstanceOf(BadRequestException);
     await expect(attempt).rejects.toMatchObject({ response: expect.objectContaining({ code: 'SEATS_UNAVAILABLE' }) });
     expect(tx.paymentProof.create).not.toHaveBeenCalled();
+  });
+
+  it('refuses when the 72-hour cleanup deleted the details while the image was uploading (re-checked under the lock)', async () => {
+    const { tx, upload, upload1 } = fixture({ status: 'cancelled', lastEnd: EXPIRED, attendeesCompletedAt: NOW, factsInsideTx: { attendees: 0 } });
+    await expect(upload1()).rejects.toMatchObject({ response: expect.objectContaining({ code: 'HOLD_EXPIRED' }) });
+    expect(tx.paymentProof.create).not.toHaveBeenCalled();
+    expect(upload.deleteStoredImage).toHaveBeenCalled();
+  });
+
+  it('refuses after the sale window closed or the event is no longer on sale', async () => {
+    const closed = fixture({ status: 'cancelled', lastEnd: EXPIRED, attendeesCompletedAt: NOW, saleEndsAt: new Date(NOW.getTime() - 1000) });
+    await expect(closed.upload1()).rejects.toThrow('Sales for these tickets have closed');
+    const cancelledEvent = fixture({ status: 'cancelled', lastEnd: EXPIRED, attendeesCompletedAt: NOW, eventStatus: 'cancelled' });
+    await expect(cancelledEvent.upload1()).rejects.toThrow('Sales for these tickets have closed');
+  });
+
+  it('refuses when the buyer already has a newer active order for the event', async () => {
+    const { tx, upload1 } = fixture({ status: 'cancelled', lastEnd: EXPIRED, attendeesCompletedAt: NOW, newerOrder: true });
+    await expect(upload1()).rejects.toMatchObject({ response: expect.objectContaining({ code: 'NEWER_ORDER_EXISTS' }) });
+    expect(tx.ticketTier.update).not.toHaveBeenCalled();
   });
 
   it('keeps the old answer (HOLD_EXPIRED) outside the window, after a buyer cancel, or without details', async () => {
