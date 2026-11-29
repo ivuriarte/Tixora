@@ -41,6 +41,8 @@ interface AdminReg {
   holdExpiresAt?: string | null;
   event: { title: string; slug: string; startsAt: string; venue: string; address: string | null; landmark: string | null };
   user: { email: string; firstName: string | null; lastName: string | null } | null;
+  /** Null for a guest order (no account owns it). */
+  userId?: string | null;
   attendees: Array<{
     id: string;
     firstName: string;
@@ -78,6 +80,11 @@ export default function AdminRegistrationDetailPage() {
   const [releaseOpen, setReleaseOpen] = useState(false);
   const [releaseBusy, setReleaseBusy] = useState(false);
   const [releaseNotice, setReleaseNotice] = useState<{ kind: 'ok' | 'error'; text: string } | null>(null);
+  // Organizer-assisted recovery: a one-time link that attaches this guest order to the buyer's account.
+  const [ownerEmail, setOwnerEmail] = useState('');
+  const [ownerConfirmOpen, setOwnerConfirmOpen] = useState(false);
+  const [ownerBusy, setOwnerBusy] = useState(false);
+  const [ownerNotice, setOwnerNotice] = useState<{ kind: 'ok' | 'error'; text: string } | null>(null);
 
   const REJECT_REASONS = [
     'Amount does not match',
@@ -156,6 +163,30 @@ export default function AdminRegistrationDetailPage() {
       });
     } finally {
       setReleaseBusy(false);
+    }
+  };
+
+  const sendOwnershipLink = async () => {
+    const email = ownerEmail.trim().toLowerCase();
+    setOwnerBusy(true);
+    setOwnerNotice(null);
+    try {
+      await api.post(`/admin/registrations/${id}/ownership-link`, { email });
+      setOwnerConfirmOpen(false);
+      setOwnerNotice({
+        kind: 'ok',
+        text: `Link sent to ${email}. It works once and expires in 72 hours. The buyer must sign in with this email.`,
+      });
+    } catch (e: unknown) {
+      const err = e as { response?: { data?: { message?: string | string[] } } };
+      const message = err.response?.data?.message;
+      setOwnerConfirmOpen(false);
+      setOwnerNotice({
+        kind: 'error',
+        text: (Array.isArray(message) ? message.join(', ') : message) ?? 'Could not send the link. Please try again.',
+      });
+    } finally {
+      setOwnerBusy(false);
     }
   };
 
@@ -438,6 +469,70 @@ export default function AdminRegistrationDetailPage() {
           cancelLabel="Keep hold"
           onConfirm={() => void releaseHold()}
           onCancel={() => setReleaseOpen(false)}
+        />
+
+        {!reg.userId && reg.status !== 'cancelled' && (
+          <div className="bg-white border border-gray-200 rounded-2xl p-5 space-y-3" data-testid="ownership-link-card">
+            <h2 className="font-semibold text-gray-900">Buyer can&apos;t open this order?</h2>
+            <p className="text-sm text-gray-600">
+              This is a guest order, so no account owns it. If the buyer contacts you and you have checked the payment and
+              who they are, send them a one-time link. They sign in with that email and the order is added to their
+              account, so they can finish anything that is missing. The link expires in 72 hours.
+            </p>
+            <p className="text-sm text-gray-600">
+              {reg.attendees.find((a) => a.isLead)?.email
+                ? 'Send it to the email on the order. To use a different address (for example a typo in the order), ask Axon support.'
+                : 'This order has no email yet. Use the email the buyer gives you.'}
+            </p>
+            <form
+              className="flex flex-col gap-2 sm:flex-row"
+              onSubmit={(event) => {
+                event.preventDefault();
+                if (ownerEmail.trim()) setOwnerConfirmOpen(true);
+              }}
+            >
+              <label className="sr-only" htmlFor="ownership-email">Buyer&apos;s email</label>
+              <input
+                id="ownership-email"
+                type="email"
+                required
+                autoComplete="off"
+                value={ownerEmail}
+                placeholder="Buyer's email address"
+                onChange={(event) => setOwnerEmail(event.target.value)}
+                className="min-h-[44px] flex-1 rounded-lg border border-gray-300 px-3 py-2 text-sm"
+              />
+              <button
+                type="submit"
+                disabled={ownerBusy || !ownerEmail.trim()}
+                className="min-h-[44px] px-4 py-2 rounded-lg border border-primary text-primary text-sm font-semibold hover:bg-primary/5 disabled:opacity-50"
+              >
+                Send ownership link
+              </button>
+            </form>
+            {ownerNotice && (
+              <div
+                className={`rounded-xl border px-4 py-3 text-sm ${
+                  ownerNotice.kind === 'ok' ? 'border-green-200 bg-green-50 text-green-800' : 'border-red-200 bg-red-50 text-red-800'
+                }`}
+                role={ownerNotice.kind === 'ok' ? 'status' : 'alert'}
+              >
+                {ownerNotice.text}
+              </div>
+            )}
+          </div>
+        )}
+
+        <ConfirmModal
+          open={ownerConfirmOpen}
+          loading={ownerBusy}
+          variant="warning"
+          title="Send an ownership link?"
+          message={`We'll email ${ownerEmail.trim().toLowerCase()} a one-time link to this order. Only send it to the person who paid.`}
+          confirmLabel="Send link"
+          cancelLabel="Cancel"
+          onConfirm={() => void sendOwnershipLink()}
+          onCancel={() => setOwnerConfirmOpen(false)}
         />
 
         {reg.status === 'verified' && (

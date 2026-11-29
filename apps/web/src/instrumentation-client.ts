@@ -20,6 +20,19 @@ if (typeof window !== 'undefined' && RESUME_PATH.test(window.location.pathname) 
   window.history.replaceState(null, '', window.location.pathname + window.location.search);
 }
 
+// The organizer's ownership link (/claim-order#t=…) carries a one-time secret the same way.
+const CLAIM_ORDER_PATH = /^\/claim-order\/?$/;
+if (typeof window !== 'undefined' && CLAIM_ORDER_PATH.test(window.location.pathname) && window.location.hash) {
+  const fragment = window.location.hash;
+  (window as unknown as { __axonClaimFragment?: string }).__axonClaimFragment = fragment;
+  try {
+    window.sessionStorage.setItem('axon_claim_fragment', fragment);
+  } catch {
+    // Storage can be blocked; the window global still works for this page view.
+  }
+  window.history.replaceState(null, '', window.location.pathname + window.location.search);
+}
+
 const dsn = process.env.NEXT_PUBLIC_SENTRY_DSN;
 // Deployed environments (UAT and production) report to Sentry; local development does not.
 const appEnv = process.env.NEXT_PUBLIC_APP_ENV;

@@ -29,6 +29,7 @@ import {
   RequestGuestCheckoutCodeDto,
 } from './dto/checkout-confirmation.dto';
 import { ValidateReferralCodeDto } from '../admin/dto/referral-code.dto';
+import { ClaimOwnershipLinkDto } from './dto/guest-order-recovery.dto';
 import { Throttle } from '@nestjs/throttler';
 import { Public } from '../common/decorators/public.decorator';
 
@@ -153,9 +154,10 @@ export class RegistrationsController {
   requestGuestConfirmationCode(
     @Param('id') id: string,
     @Body() dto: RequestGuestCheckoutCodeDto,
+    @Req() req: Request,
     @Headers('x-registration-token') token?: string,
   ) {
-    return this.registrationsService.requestGuestConfirmationCode(id, token, dto.email);
+    return this.registrationsService.requestGuestConfirmationCode(id, token, dto.email, this.clientIp(req));
   }
 
   @Public()
@@ -204,6 +206,22 @@ export class RegistrationsController {
       page ? parseInt(page, 10) : 1,
       limit ? Math.min(parseInt(limit, 10), 50) : 20,
     );
+  }
+
+  @Post('claim-guest-orders')
+  @HttpCode(HttpStatus.OK)
+  @Throttle({ default: { ttl: 60_000, limit: 10 } })
+  @ApiOperation({ summary: "Attach guest orders whose lead email is the signed-in account's verified email" })
+  claimGuestOrders(@CurrentUser() user: JwtPayload) {
+    return this.registrationsService.claimGuestOrdersByEmail(user.sub);
+  }
+
+  @Post('claim-ownership-link')
+  @HttpCode(HttpStatus.OK)
+  @Throttle({ default: { ttl: 60_000, limit: 10 } })
+  @ApiOperation({ summary: "Use an organizer's one-time ownership link (the account email must match)" })
+  claimOwnershipLink(@Body() dto: ClaimOwnershipLinkDto, @CurrentUser() user: JwtPayload) {
+    return this.registrationsService.claimByOwnershipLink(dto.token, user.sub);
   }
 
   @Get('check')

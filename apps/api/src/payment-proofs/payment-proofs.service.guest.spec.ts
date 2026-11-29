@@ -16,6 +16,9 @@ function fixture(
     total: 500,
     attendeeCount: 1,
     attendeesCompletedAt,
+    tierId: null,
+    referenceNumber: 'AX-TEST1',
+    event: { title: 'Sample Event' },
   };
   const tx = {
     paymentProof: {
@@ -42,6 +45,8 @@ function fixture(
   };
   const prisma = {
     registration: { findUnique: jest.fn().mockResolvedValue(registration) },
+    // Late-payment lookup for a released order: no hold-expiry record unless a test adds one.
+    auditLog: { findFirst: jest.fn().mockResolvedValue(null) },
     $transaction: jest.fn((callback: (client: typeof tx) => Promise<unknown>) => callback(tx)),
   };
   const upload = {

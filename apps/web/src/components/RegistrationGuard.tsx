@@ -12,6 +12,7 @@ interface Tier {
   id: string;
   name: string;
   price: number;
+  orderFee?: number;
   inclusions?: Array<{ id?: string; label: string; stubEnabled?: boolean; sortOrder?: number }>;
   availableQuantity: number;
   totalQuantity: number;
@@ -58,6 +59,8 @@ interface Props {
     qrImageUrl?: string;
   }> | null;
   disabled: boolean;
+  /** The event runs the details-first pilot (only applies to visitors who are not signed in). */
+  guestDetailsFirst?: boolean;
 }
 
 export default function RegistrationGuard({
@@ -72,6 +75,7 @@ export default function RegistrationGuard({
   gcashNumber,
   paymentMethods,
   disabled,
+  guestDetailsFirst = false,
 }: Props) {
   const { isAuthenticated, isHydrating } = useAuthStore();
   const isHydrated = !isHydrating;
@@ -205,6 +209,7 @@ export default function RegistrationGuard({
         gcashNumber={gcashNumber ?? null}
         paymentMethods={paymentMethods ?? null}
         disabled={disabled}
+        detailsFirst={guestDetailsFirst && !isAuthenticated && optionalInclusions.length === 0}
       />
     );
   }

@@ -6,6 +6,7 @@ import { formatPHP } from '@axon-tickets/utils';
 import { trackPixelCustomEvent } from '@/lib/metaPixel';
 import { trackInternalFunnelEvent } from '@/lib/funnel';
 import type { EventOptionalInclusion } from '@axon-tickets/types';
+import { orderTotal } from '@/lib/orderTotal';
 
 /** Privacy: keep first letter of each word, mask the rest. "Ian Uriarte" -> "I•• U••••••" */
 function maskAccountName(name: string): string {
@@ -27,6 +28,8 @@ interface Tier {
   id: string;
   name: string;
   price: number;
+  /** Server-computed service fee for one order of this tier (same rule as checkout). */
+  orderFee?: number;
   inclusions?: Array<{ id?: string; label: string; stubEnabled?: boolean; sortOrder?: number }>;
   availableQuantity: number;
   totalQuantity: number;
@@ -51,6 +54,8 @@ interface Props {
     qrImageUrl?: string;
   }> | null;
   disabled?: boolean;
+  /** Guest order recovery pilot: this visitor enters details before paying. */
+  detailsFirst?: boolean;
 }
 
 export default function RegistrationPanel({
@@ -63,6 +68,7 @@ export default function RegistrationPanel({
   gcashNumber,
   paymentMethods,
   disabled = false,
+  detailsFirst = false,
 }: Props) {
   const router = useRouter();
   const [isPending, startTransition] = useTransition();
@@ -73,6 +79,17 @@ export default function RegistrationPanel({
 
   const selected = tiers.find((t) => t.id === selectedId);
   const maxQty = Math.min(selected?.maxPerOrder ?? 10, selected?.availableQuantity ?? 0);
+  const price = selected ? orderTotal({ unitPrice: selected.price, qty, orderFee: selected.orderFee }) : null;
+  const paidOrder = Boolean(price && ((price.total ?? price.subtotal) > 0 || (selected?.price ?? 0) > 0));
+  const hasAddOns = optionalInclusions.length > 0;
+  // Details-first never applies to add-on events (their checkout already starts with attendees).
+  const showDetailsFirst = detailsFirst && !hasAddOns;
+  // What happens after the button, in the order it really happens for this visitor.
+  const howItWorks = hasAddOns
+    ? 'How it works: enter the attendee details and choose any add-ons, then pay and upload your payment screenshot. Payment details are shown at the payment step.'
+    : showDetailsFirst
+      ? 'How it works: enter your details and confirm your email, then pay within 60 minutes and upload your payment screenshot. Payment details are shown on the next step.'
+      : 'How it works: you reserve your seats and see the payment details on the next step, pay and upload your screenshot, then enter the attendee details.';
 
   const handleRegister = () => {
     if (!selectedId) return;
@@ -196,9 +213,9 @@ export default function RegistrationPanel({
         </div>
       )}
 
-      {/* Running total */}
-      {selected && !disabled && qty > 0 && (
-        <div className="rounded-xl border border-gray-200 bg-gray-50 px-4 py-3 text-sm space-y-1.5">
+      {/* Running total: the same amount the payment page asks for (service fee included). */}
+      {selected && price && !disabled && qty > 0 && (
+        <div className="rounded-xl border border-gray-200 bg-gray-50 px-4 py-3 text-sm space-y-1.5" data-testid="order-total">
           <div className="flex justify-between text-gray-600">
             <span>{selected.name}</span>
             <span>{selected.price === 0 ? 'Free' : formatPHP(selected.price)}</span>
@@ -209,12 +226,28 @@ export default function RegistrationPanel({
               <span>× {qty}</span>
             </div>
           )}
-          <div className="flex justify-between font-semibold text-gray-900 border-t border-gray-200 pt-2">
-            <span>Total</span>
-            <span className="text-primary">
-              {selected.price === 0 ? 'Free' : formatPHP(selected.price * qty)}
-            </span>
-          </div>
+          {price.fee !== null && price.fee > 0 && (
+            <div className="flex justify-between text-gray-600" data-testid="order-total-fee">
+              <span>Service fee <span className="text-xs text-gray-600">(once per order)</span></span>
+              <span>{formatPHP(price.fee)}</span>
+            </div>
+          )}
+          {price.total === null ? (
+            <div className="flex justify-between font-semibold text-gray-900 border-t border-gray-200 pt-2">
+              <span>Tickets</span>
+              <span className="text-primary">{paidOrder ? formatPHP(price.subtotal) : 'Free'}</span>
+            </div>
+          ) : (
+            <div className="flex justify-between font-semibold text-gray-900 border-t border-gray-200 pt-2">
+              <span>{hasAddOns ? 'Total before add-ons' : 'Total to pay'}</span>
+              <span className="text-primary" data-testid="order-total-amount">
+                {price.total > 0 ? formatPHP(price.total) : 'Free'}
+              </span>
+            </div>
+          )}
+          {price.total === null && paidOrder && (
+            <p className="text-xs text-gray-600">A service fee is added on the next step.</p>
+          )}
         </div>
       )}
 
@@ -278,7 +311,7 @@ export default function RegistrationPanel({
                 </div>
               )}
             </div>
-            <p className="text-xs text-[#756a92]">Payment instructions are shown after registration. Ticket prices are listed above before you continue.</p>
+            {paidOrder && <p className="text-xs leading-5 text-[#756a92]" data-testid="how-it-works">{howItWorks}</p>}
           </div>
         );
       })()}
@@ -289,7 +322,7 @@ export default function RegistrationPanel({
           <p className="font-semibold text-gray-800 text-sm">Payment via bank transfer</p>
           {bankName && <p>{bankName}</p>}
           {gcashNumber && <p>GCash: {gcashNumber}</p>}
-          <p className="text-[#756a92]">Payment instructions are shown after registration. Ticket prices are listed above before you continue.</p>
+          {paidOrder && <p className="text-[#756a92]" data-testid="how-it-works">{howItWorks}</p>}
         </div>
       )}
 
@@ -324,9 +357,11 @@ export default function RegistrationPanel({
           ? 'Loading…'
           : disabled
             ? 'Unavailable'
-            : selected?.price === 0
+            : !paidOrder
               ? 'Register Free'
-              : 'Proceed to Payment'}
+              : showDetailsFirst
+                ? 'Continue to your details'
+                : 'Proceed to Payment'}
       </button>
     </div>
   );

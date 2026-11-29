@@ -14,6 +14,35 @@ import { RegistrationHoldService } from '../registrations/registration-hold.serv
 const CLEANUP_BATCH = 100;
 const CLEANUP_BUDGET_MS = 7_000;
 const LEGACY_HOLD_MS = 24 * 60 * 60 * 1000;
+/** Unpaid guest orders whose details are deleted per cleanup run (guest order recovery). */
+const UNPAID_DETAILS_BATCH = 25;
+
+/** What an anonymised attendee row keeps: nothing that identifies a person. */
+function anonymizedAttendeeData(attendeeId: string): Prisma.AttendeeUpdateInput {
+  return {
+    firstName: 'Deleted',
+    lastName: `Attendee ${attendeeId.slice(0, 8)}`,
+    email: null,
+    phone: null,
+    company: null,
+    jobTitle: null,
+    birthday: null,
+    gender: null,
+    genderIdentity: null,
+    raceDivision: null,
+    city: null,
+    emergencyContactName: null,
+    emergencyContactPhone: null,
+    emergencyContactRelationship: null,
+    claimMethod: null,
+    deliveryAddress: Prisma.JsonNull,
+    bibNumber: null,
+    bibSequence: null,
+    bibAssignedAt: null,
+    qrToken: null,
+    selectedSubEvents: Prisma.JsonNull,
+  };
+}
 
 @Injectable()
 export class SchedulerService {
@@ -397,29 +426,7 @@ export class SchedulerService {
           for (const attendee of registration.attendees) {
             await tx.attendee.update({
               where: { id: attendee.id },
-              data: {
-                firstName: 'Deleted',
-                lastName: `Attendee ${attendee.id.slice(0, 8)}`,
-                email: null,
-                phone: null,
-                company: null,
-                jobTitle: null,
-                birthday: null,
-                gender: null,
-                genderIdentity: null,
-                raceDivision: null,
-                city: null,
-                emergencyContactName: null,
-                emergencyContactPhone: null,
-                emergencyContactRelationship: null,
-                claimMethod: null,
-                deliveryAddress: Prisma.JsonNull,
-                bibNumber: null,
-                bibSequence: null,
-                bibAssignedAt: null,
-                qrToken: null,
-                selectedSubEvents: Prisma.JsonNull,
-              },
+              data: anonymizedAttendeeData(attendee.id),
             });
           }
           await tx.paymentProof.deleteMany({
@@ -509,9 +516,19 @@ export class SchedulerService {
       ...deadlinePassed.map((r) => ({ id: r.id, reason: 'Guest checkout hold expired' })),
       ...legacyStale.map((r) => ({ id: r.id, reason: 'Registration abandoned' })),
     ];
-    if (!work.length) return;
+    if (work.length) {
+      this.logger.log({ msg: 'Hold cleanup: found expired holds', count: work.length });
+      await this.releaseExpiredHolds(work, { now, legacyCutoff }, startedAt);
+    }
+    await this.purgeUnpaidGuestDetails(now, startedAt);
+  }
 
-    this.logger.log({ msg: 'Hold cleanup: found expired holds', count: work.length });
+  private async releaseExpiredHolds(
+    work: Array<{ id: string; reason: string }>,
+    cutoffs: { now: Date; legacyCutoff: Date },
+    startedAt: number,
+  ): Promise<void> {
+    const { now, legacyCutoff } = cutoffs;
 
     for (const item of work) {
       if (Date.now() - startedAt > CLEANUP_BUDGET_MS) {
@@ -535,5 +552,73 @@ export class SchedulerService {
         });
       }
     }
+  }
+
+  /**
+   * Guest order recovery retention rule: a guest who gave details but never paid keeps them for
+   * `GUEST_UNPAID_RETENTION_HOURS` (default 72) after the hold ended, so a late payment can still
+   * be matched; then the details are anonymised. Only unowned, cancelled orders with no payment
+   * proof, whose hold ended by expiry or cancel. Small batches inside the cleanup's time budget.
+   */
+  async purgeUnpaidGuestDetails(now = new Date(), startedAt = Date.now()): Promise<number> {
+    const hours = this.guestHold?.unpaidRetentionHours ?? 72;
+    const cutoff = new Date(now.getTime() - hours * 3_600_000);
+    const due = await this.prisma.registration.findMany({
+      where: {
+        userId: null,
+        status: 'cancelled',
+        holdExpiresAt: { lt: cutoff },
+        proofs: { none: {} },
+        attendees: { some: { email: { not: null } } },
+      },
+      orderBy: { holdExpiresAt: 'asc' },
+      take: UNPAID_DETAILS_BATCH,
+      select: { id: true, attendees: { select: { id: true } } },
+    });
+    let purged = 0;
+    for (const registration of due) {
+      if (Date.now() - startedAt > CLEANUP_BUDGET_MS) {
+        this.logger.warn({ msg: 'Unpaid details cleanup stopped at its time budget; the next run continues' });
+        break;
+      }
+      try {
+        await this.prisma.$transaction(async (tx) => {
+          // Lock the row first (the proof upload locks it too), then re-check: a late proof may
+          // have just reopened this order, and it must win or wait, never be anonymised under.
+          await tx.$queryRaw(Prisma.sql`SELECT id FROM registrations WHERE id = ${registration.id} FOR UPDATE`);
+          const current = await tx.registration.findUnique({
+            where: { id: registration.id },
+            select: { status: true, userId: true, _count: { select: { proofs: true } } },
+          });
+          if (!current || current.status !== 'cancelled' || current.userId !== null || current._count.proofs > 0) {
+            return;
+          }
+          for (const attendee of registration.attendees) {
+            await tx.attendee.update({ where: { id: attendee.id }, data: anonymizedAttendeeData(attendee.id) });
+          }
+          await tx.guestRegistrationEmailClaim.deleteMany({ where: { registrationId: registration.id } });
+          await tx.registration.update({
+            where: { id: registration.id },
+            data: { guestEmail: null, guestResumeEmail: null, guestAccessTokenHash: null, notes: null },
+          });
+          await this.audit.logWith(tx, {
+            action: 'UNPAID_GUEST_DETAILS_DELETED',
+            entityType: 'Registration',
+            entityId: registration.id,
+            registrationId: registration.id,
+            metadata: { retentionHours: hours, attendeesAnonymized: registration.attendees.length },
+          });
+          purged += 1;
+        });
+      } catch (error) {
+        this.logger.error({
+          msg: 'Unpaid details cleanup failed; the next run retries',
+          registrationId: registration.id,
+          error: error instanceof Error ? error.message : String(error),
+        });
+      }
+    }
+    if (purged > 0) this.logger.log({ msg: 'Unpaid guest details deleted', count: purged });
+    return purged;
   }
 }

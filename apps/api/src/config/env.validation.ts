@@ -42,6 +42,9 @@ export const validationSchema = Joi.object({
   GUEST_HOLD_EXTENDED_HOURS: Joi.number().integer().min(1).max(72).default(24),
   GUEST_HOLDS_PER_IP: Joi.number().integer().min(1).max(20).default(5),
   GUEST_EXTENDED_HOLDS_PER_IP: Joi.number().integer().min(1).max(10).default(2),
+  // Guest order recovery (docs/specs/guest-order-recovery.md).
+  GUEST_DETAILS_FIRST_EVENT_IDS: Joi.string().allow('').default(''),
+  GUEST_UNPAID_RETENTION_HOURS: Joi.number().integer().min(24).max(168).default(72),
 
   OPTIONAL_INCLUSIONS_ENABLED: Joi.boolean().truthy('true').falsy('false').default(false),
   INCLUSION_QUOTE_TTL_MINUTES: Joi.number().integer().min(5).max(60).default(15),

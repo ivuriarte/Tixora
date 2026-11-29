@@ -306,7 +306,7 @@ export class EmailService implements OnModuleDestroy {
       ? `<p style="margin:24px 0"><a href="${registrationUrl}" style="background:#7C3AED;color:#fff;padding:12px 22px;text-decoration:none;border-radius:8px;display:inline-block;font-weight:600">View My Registration</a></p>`
       : '';
     const scenarioMessage = scenario === 'guest'
-      ? 'You completed checkout as a guest. No customer profile was created, and your email is used only for this transaction and its event updates.'
+      ? 'You completed checkout as a guest. No customer profile was created, and your email is used only for this transaction and its event updates. If you placed this order, you can follow it on any phone or browser by signing in at axontickets.online with the email you used for it; the order is then added to your account.'
       : scenario === 'activated'
         ? 'Your verified Axon account is now connected to this transaction, so you can monitor it from My Registrations.'
         : 'Because you submitted while signed in, you can monitor the review from My Registrations without another verification code.';
@@ -1081,30 +1081,118 @@ export class EmailService implements OnModuleDestroy {
     eventTitle: string,
     reason: string,
     registrationUrl: string,
+    extra: { total?: number; signInEmail?: string } = {},
   ): Promise<void> {
-    await this.send(
-      to,
-      `We could not verify your payment — ${eventTitle}`,
-      `<div style="font-family:sans-serif;max-width:600px;margin:0 auto;padding:24px">
-        <h2 style="color:#1A3A5C">${eventTitle}</h2>
-        <p style="color:#374151">Hi ${firstName},</p>
-        <p style="color:#374151">We checked your payment screenshot for reference <strong style="color:#7C3AED">${referenceNumber}</strong>, but we could not approve it.</p>
-        <div style="background:#fef2f2;border-left:4px solid #dc2626;padding:12px 16px;margin:16px 0;color:#991b1b;border-radius:0 8px 8px 0">
-          <strong>Reason:</strong> ${reason}
-        </div>
-        <p style="color:#374151">Please upload a new, clearer screenshot of your payment. Make sure it shows:</p>
+    const safeTitle = this.escapeHtml(eventTitle);
+    const safeName = this.escapeHtml(firstName || 'there');
+    const safeReference = this.escapeHtml(referenceNumber);
+    const safeReason = this.escapeHtml(reason);
+    const totalLabel =
+      typeof extra.total === 'number' && extra.total > 0 ? `₱${this.formatPesos(extra.total)}` : null;
+    // What to do depends on why it was not approved. Amount problems are about the money, not
+    // the picture: a clearer screenshot of the same transfer would be rejected again.
+    const amountProblem = /amount/i.test(reason);
+    const nextStep = amountProblem
+      ? `<p style="color:#374151">The amount in your screenshot did not match the total for this order${
+          totalLabel ? `, which is <strong>${totalLabel}</strong> (tickets plus the service fee)` : ''
+        }.</p>
+        <p style="color:#374151">If you sent less, please send the remaining amount to the same account, with your reference number <strong>${safeReference}</strong> in the remarks. Then upload a screenshot of that second transfer. The organizer will check both payments.</p>`
+      : `<p style="color:#374151">Please upload a new, clearer screenshot of your payment${
+          totalLabel ? ` (total <strong>${totalLabel}</strong>)` : ''
+        }. Make sure it shows:</p>
         <ul style="color:#374151;font-size:14px;padding-left:20px">
           <li>The amount transferred</li>
           <li>The date and time of the transfer</li>
           <li>The recipient's name or account number</li>
-        </ul>
+        </ul>`;
+    const signInNote = extra.signInEmail
+      ? `<p style="color:#374151;background:#f5f3ff;border-radius:8px;padding:12px 16px">The button opens your order after you <strong>sign in with ${this.escapeHtml(extra.signInEmail)}</strong>, the email on this order. If you don't have an account yet, signing in creates one with a code sent to this inbox, and your order will be there.</p>`
+      : '';
+    await this.send(
+      to,
+      `We could not verify your payment — ${eventTitle}`,
+      `<div style="font-family:sans-serif;max-width:600px;margin:0 auto;padding:24px">
+        <h2 style="color:#1A3A5C">${safeTitle}</h2>
+        <p style="color:#374151">Hi ${safeName},</p>
+        <p style="color:#374151">We checked your payment screenshot for reference <strong style="color:#7C3AED">${safeReference}</strong>, but we could not approve it yet.</p>
+        <div style="background:#fef2f2;border-left:4px solid #dc2626;padding:12px 16px;margin:16px 0;color:#991b1b;border-radius:0 8px 8px 0">
+          <strong>Reason:</strong> ${safeReason}
+        </div>
+        ${nextStep}
+        ${signInNote}
         <p style="margin:24px 0">
           <a href="${registrationUrl}" style="background:#7C3AED;color:white;padding:12px 24px;text-decoration:none;border-radius:8px;display:inline-block;font-weight:600">Upload a New Screenshot</a>
         </p>
-        <p style="color:#64748b;font-size:13px">If you need help, reply to this email or contact our support team.</p>
+        <p style="color:#64748b;font-size:13px">Your order and your seats are kept while you do this. You do not need to register again. If you need help, reply to this email or message the organizer with your reference number.</p>
         <p style="margin-top:24px;color:#9ca3af;font-size:12px">Axon Tickets · Online Ticketing Platform</p>
       </div>`,
     );
+  }
+
+  /**
+   * Details-first checkout (pilot): the buyer confirmed their details and email; payment is next.
+   * A link back to the payment page that works in any browser. Fixed template.
+   */
+  async sendGuestDetailsSavedEmail(
+    to: string,
+    input: { eventTitle: string; referenceNumber: string; resumeUrl: string; holdExpiresAt: Date },
+  ): Promise<boolean> {
+    const title = this.escapeHtml(input.eventTitle);
+    const reference = this.escapeHtml(input.referenceNumber);
+    const deadline = this.escapeHtml(this.formatDeadline(input.holdExpiresAt));
+    return this.sendOnceWithin(
+      to,
+      `Your details are saved: pay to keep your seats for ${input.eventTitle}`,
+      `<div style="font-family:sans-serif;max-width:600px;margin:0 auto;padding:24px">
+        <h1 style="color:#4C1D95;margin-bottom:4px">One step left: your payment</h1>
+        <h2 style="margin-top:0;color:#1A3A5C">${title}</h2>
+        <p style="color:#374151">Your attendee details are saved. Pay and upload your payment screenshot to finish.</p>
+        <div style="background:#f5f3ff;border-radius:12px;padding:16px;margin:20px 0;border-left:4px solid #7C3AED">
+          <p style="margin:0 0 4px;font-size:12px;color:#6b7280;text-transform:uppercase;letter-spacing:0.05em">Reference Number</p>
+          <p style="font-size:22px;font-weight:bold;color:#4C1D95;margin:0;letter-spacing:2px">${reference}</p>
+          <p style="margin:8px 0 0;color:#4C1D95;font-size:13px">Your seats are held until <strong>${deadline}</strong>. Put this reference number in your transfer remarks.</p>
+        </div>
+        <p style="margin-top:16px">
+          <a href="${input.resumeUrl}" style="background:#7C3AED;color:#ffffff;text-decoration:none;font-weight:600;padding:12px 24px;border-radius:8px;display:inline-block">Continue to payment →</a>
+        </p>
+        <p style="color:#374151;font-size:14px">This link works on any phone or browser, so you can switch to your banking app and come back here.</p>
+        <p style="color:#64748b;font-size:13px">If you don't pay, the seats are released when the hold ends, and we delete your details within 72 hours. Anyone with this link can open this order, so please don't forward it.</p>
+        <p style="margin-top:24px;color:#9ca3af;font-size:12px">Axon Tickets · Online Ticketing Platform</p>
+      </div>`,
+      5_000,
+    );
+  }
+
+  /**
+   * Organizer-assisted recovery: a one-time link that attaches a guest order to the account the
+   * buyer signs in with (it must be this email). Fixed template.
+   */
+  async sendOwnershipLinkEmail(
+    to: string,
+    input: { eventTitle: string; referenceNumber: string; claimUrl: string; expiresInHours: number },
+  ): Promise<boolean> {
+    const title = this.escapeHtml(input.eventTitle);
+    const reference = this.escapeHtml(input.referenceNumber);
+    const recipient = this.escapeHtml(to);
+    return this.sendWithRetry(
+      to,
+      `Open your order for ${input.eventTitle}`,
+      `<div style="font-family:sans-serif;max-width:600px;margin:0 auto;padding:24px">
+        <h1 style="color:#4C1D95;margin-bottom:4px">Here's the link to your order</h1>
+        <h2 style="margin-top:0;color:#1A3A5C">${title}</h2>
+        <p style="color:#374151">The event organizer sent you this link so you can open your order (reference <strong>${reference}</strong>) and finish anything that is still missing.</p>
+        <p style="margin-top:16px">
+          <a href="${input.claimUrl}" style="background:#7C3AED;color:#ffffff;text-decoration:none;font-weight:600;padding:12px 24px;border-radius:8px;display:inline-block">Open my order →</a>
+        </p>
+        <p style="color:#374151;font-size:14px">You will be asked to sign in with <strong>${recipient}</strong>. We send a short code to this inbox. If you don't have an account yet, this creates one, and the order is added to it.</p>
+        <p style="color:#64748b;font-size:13px">The link works once and expires in ${input.expiresInHours} hours. If you weren't expecting this email, you can ignore it; nothing changes.</p>
+        <p style="margin-top:24px;color:#9ca3af;font-size:12px">Axon Tickets · Online Ticketing Platform</p>
+      </div>`,
+    );
+  }
+
+  private formatPesos(value: number): string {
+    return value.toLocaleString('en-PH', { minimumFractionDigits: 0, maximumFractionDigits: 2 });
   }
 
   async sendOrganizationTeamInvite(
