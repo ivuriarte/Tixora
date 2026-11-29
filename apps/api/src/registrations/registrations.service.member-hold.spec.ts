@@ -152,13 +152,28 @@ describe('GET /registrations/:id exposes the hold deadline to its owner', () => 
       .fn()
       .mockResolvedValueOnce({ id: 'reg_1' }) // the expired-hold probe
       .mockResolvedValueOnce({ ...expiredRow, status: 'cancelled' }); // the page read after release
-    const out = (await service.findById('reg_1', 'user_1')) as unknown as { status: string; holdExpiresAt: string | null };
+    // Late-payment facts for the released order: no attendee details, so no late payment.
+    (prisma.registration as any).findUnique = jest.fn().mockResolvedValue({
+      status: 'cancelled',
+      holdExpiresAt: expiredRow.holdExpiresAt,
+      _count: { proofs: 0, attendees: 0 },
+      lineItems: [],
+    });
+    (prisma as any).auditLog = {
+      findFirst: jest.fn().mockResolvedValue({ action: 'REGISTRATION_AUTO_CANCELLED', metadata: { reason: 'Hold expired' } }),
+    };
+    const out = (await service.findById('reg_1', 'user_1')) as unknown as {
+      status: string;
+      holdExpiresAt: string | null;
+      latePaymentAllowed: boolean;
+    };
     expect(holds.releasePendingHold).toHaveBeenCalledWith(
       'reg_1',
       expect.objectContaining({ onlyIfExpired: expect.objectContaining({ now: NOW }) }),
     );
     expect(out.status).toBe('cancelled');
     expect(out.holdExpiresAt).toBeNull();
+    expect(out.latePaymentAllowed).toBe(false);
   });
 
   it('does not release a hold that is still running', async () => {

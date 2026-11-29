@@ -1,6 +1,6 @@
 import type { MetadataRoute } from 'next';
 
-const PRIVATE_PATHS = ['/admin/', '/api/', '/auth/', '/account/', '/checkout/'];
+const PRIVATE_PATHS = ['/admin/', '/api/', '/auth/', '/account/', '/checkout/', '/claim-order'];
 
 export default function robots(): MetadataRoute.Robots {
   if (process.env.NEXT_PUBLIC_APP_ENV === 'uat') {

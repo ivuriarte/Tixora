@@ -52,6 +52,9 @@ interface Event {
   tiers: Tier[];
   optionalInclusions?: EventOptionalInclusion[];
   isFree?: boolean;
+  platformFee?: number | null;
+  /** Guest order recovery pilot: guests give details before paying. */
+  guestDetailsFirst?: boolean;
   // Conference fields
   speakerName?: string | null;
   agenda?: AgendaItem[] | null;
@@ -446,6 +449,7 @@ export default async function EventPage({
               gcashNumber={event.gcashNumber ?? null}
               paymentMethods={event.paymentMethods ?? null}
               disabled={isPreview || isSoldOut || isCancelled}
+              guestDetailsFirst={Boolean(event.guestDetailsFirst)}
             />
             </div>
             {sponsors.length > 0 && <SponsorShowcase sponsors={sponsors} compact />}

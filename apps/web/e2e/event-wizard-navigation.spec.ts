@@ -119,7 +119,9 @@ test.describe('Event setup: editing an existing event', () => {
     await page.goto('/admin/events/event-qa');
     const enabled = page.getByLabel('Enabled');
     await expect(enabled).toBeChecked();
-    await enabled.uncheck();
+    // click, not uncheck: the failed save can turn the switch back on before uncheck() looks,
+    // which it reports as "did not change". The message below proves the click was handled.
+    await enabled.click();
     await expect(page.getByText('On-site registration could not be changed. Please try again.')).toBeVisible();
     await expect(enabled).toBeChecked();
     await page.context().close();

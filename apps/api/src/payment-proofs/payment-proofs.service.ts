@@ -13,6 +13,20 @@ import { AuditService } from '../audit/audit.service';
 import { FunnelService } from '../funnel/funnel.service';
 import { createHash, timingSafeEqual } from 'crypto';
 import { OptionalInclusionsService } from '../optional-inclusions/optional-inclusions.service';
+import { ConfigService } from '@nestjs/config';
+import { EmailService } from '../email/email.service';
+import { takeSeatsTx } from '../common/seats/seat-capacity';
+import {
+  latePaymentWindowOpen,
+  readLatePaymentFacts,
+} from '../registrations/guest-order-recovery';
+
+/** Same answer as before for a reservation that ended and cannot take a proof any more. */
+const holdExpiredError = () =>
+  new BadRequestException({
+    message: 'This reservation expired or was cancelled. Please start again.',
+    code: 'HOLD_EXPIRED',
+  });
 
 @Injectable()
 export class PaymentProofsService {
@@ -24,7 +38,67 @@ export class PaymentProofsService {
     private readonly audit: AuditService,
     private readonly funnel: FunnelService,
     @Optional() private readonly optionalInclusions?: OptionalInclusionsService,
+    @Optional() private readonly email?: EmailService,
+    @Optional() private readonly config?: ConfigService,
   ) {}
+
+  /** A released hold within the retention window can still take a (late) payment proof. */
+  private async latePaymentOpen(registrationId: string, client: unknown = this.prisma): Promise<boolean> {
+    const facts = await readLatePaymentFacts(client as any, registrationId);
+    if (!facts) return false;
+    const hours = this.config?.get<number>('guestHold.unpaidRetentionHours') ?? 72;
+    return latePaymentWindowOpen(facts, hours);
+  }
+
+  /**
+   * Late payment, re-checked under the registration row lock: the window (the 72 h cleanup may
+   * have just deleted the details), the sale window and event, and no newer active order for the
+   * same attendee emails (the buyer may have started again). Throws a plain error when refused.
+   */
+  private async assertLatePaymentStillValidTx(tx: Prisma.TransactionClient, registrationId: string) {
+    if (!(await this.latePaymentOpen(registrationId, tx))) throw holdExpiredError();
+    const order = await tx.registration.findUnique({
+      where: { id: registrationId },
+      select: {
+        eventId: true,
+        tier: { select: { saleEndsAt: true } },
+        event: { select: { status: true, startsAt: true } },
+        attendees: { select: { email: true } },
+      },
+    });
+    const now = new Date();
+    if (
+      !order ||
+      (order.tier?.saleEndsAt && order.tier.saleEndsAt.getTime() < now.getTime()) ||
+      !['on_sale', 'sold_out'].includes(String(order.event.status)) ||
+      order.event.startsAt.getTime() < now.getTime()
+    ) {
+      throw new BadRequestException({
+        message:
+          'Sales for these tickets have closed, so this order can no longer be reopened. If you already paid, please message the organizer with your reference number and payment receipt.',
+        code: 'HOLD_EXPIRED',
+      });
+    }
+    const emails = [...new Set(order.attendees.map((a) => a.email?.trim().toLowerCase()).filter((e): e is string => Boolean(e)))];
+    if (emails.length > 0) {
+      const newer = await tx.registration.findFirst({
+        where: {
+          id: { not: registrationId },
+          eventId: order.eventId,
+          status: { in: ['pending_payment', 'proof_submitted', 'pending_approval', 'verified'] },
+          attendees: { some: { email: { in: emails } } },
+        },
+        select: { id: true },
+      });
+      if (newer) {
+        throw new BadRequestException({
+          message:
+            'You already have a newer order for this event, so this one cannot be reopened. Please upload your payment on the newer order, or message the organizer with both reference numbers.',
+          code: 'NEWER_ORDER_EXISTS',
+        });
+      }
+    }
+  }
 
   async create(
     registrationId: string,
@@ -49,6 +123,9 @@ export class PaymentProofsService {
         total: true,
         attendeeCount: true,
         attendeesCompletedAt: true,
+        tierId: true,
+        referenceNumber: true,
+        event: { select: { title: true } },
       },
     });
     if (!reg) throw new NotFoundException('Registration not found');
@@ -67,15 +144,15 @@ export class PaymentProofsService {
         throw new ForbiddenException('You do not own this registration');
       }
     }
-    if (reg.status === 'cancelled') {
+    // A hold that ran out (not a cancel by the buyer or organizer) can still take a late proof
+    // within the retention window, if seats are free (checked under the tier lock below).
+    const latePayment = reg.status === 'cancelled' && (await this.latePaymentOpen(registrationId));
+    if (reg.status === 'cancelled' && !latePayment) {
       // Hold expired, was cancelled, or was released. The web shows a friendly
       // "start again" state keyed on this code instead of a raw error.
-      throw new BadRequestException({
-        message: 'This reservation expired or was cancelled. Please start again.',
-        code: 'HOLD_EXPIRED',
-      });
+      throw holdExpiredError();
     }
-    if (!['pending_payment', 'rejected'].includes(reg.status)) {
+    if (!['pending_payment', 'rejected', 'cancelled'].includes(reg.status)) {
       throw new BadRequestException(
         `Cannot upload proof for a ${reg.status} registration`,
       );
@@ -100,18 +177,33 @@ export class PaymentProofsService {
               select: { status: true, attendeesCompletedAt: true },
             })
           : { status: reg.status, attendeesCompletedAt: reg.attendeesCompletedAt };
-        if (current?.status === 'cancelled') {
+        if (current?.status === 'cancelled' && !latePayment) {
           // Lost a race with the hold cleanup or a cancel after the file was stored.
-          throw new BadRequestException({
-            message: 'This reservation expired or was cancelled. Please start again.',
-            code: 'HOLD_EXPIRED',
-          });
+          throw holdExpiredError();
         }
-        if (!current || !['pending_payment', 'rejected'].includes(current.status)) {
+        if (!current || !['pending_payment', 'rejected', 'cancelled'].includes(current.status)) {
           throw new BadRequestException('Registration is no longer accepting payment proof');
         }
         if (current.status === 'rejected') {
           await this.optionalInclusions?.assertReservationsCanResubmitTx(tx, registrationId);
+        }
+        if (current.status === 'cancelled') {
+          await this.assertLatePaymentStillValidTx(tx, registrationId);
+        }
+        // A rejected or released order no longer counts against the tier, so coming back into
+        // review must take its seats again, under the same lock and rule as a new registration.
+        if ((current.status === 'rejected' || current.status === 'cancelled') && reg.tierId) {
+          await takeSeatsTx(tx, reg.tierId, reg.attendeeCount);
+        }
+        if (current.status === 'cancelled' && typeof this.audit.logWith === 'function') {
+          await this.audit.logWith(tx, {
+            action: 'LATE_PROOF_ACCEPTED',
+            entityType: 'Registration',
+            entityId: registrationId,
+            registrationId,
+            performedById: userId ?? undefined,
+            ipAddress: ip,
+          });
         }
         const created = await tx.paymentProof.create({
           data: {
@@ -209,6 +301,12 @@ export class PaymentProofsService {
       registrationId,
     });
 
+    // A guest who gave details before paying (details-first) is told now that the transaction is
+    // complete. Other paths already sent this when the details were saved after the proof.
+    if (!reg.userId && reg.attendeesCompletedAt && reg.status !== 'rejected') {
+      await this.sendGuestSubmittedEmails(registrationId, reg.referenceNumber, reg.event.title);
+    }
+
     return {
       id: proof.id,
       registrationId: proof.registrationId,
@@ -216,6 +314,36 @@ export class PaymentProofsService {
       status: proof.status,
       uploadedAt: proof.createdAt.toISOString(),
     };
+  }
+
+  private async sendGuestSubmittedEmails(registrationId: string, referenceNumber: string, eventTitle: string) {
+    if (!this.email) return;
+    try {
+      const attendees = await this.prisma.attendee.findMany({
+        where: { registrationId },
+        select: { email: true, firstName: true, lastName: true },
+      });
+      const recipients = new Map<string, string>();
+      for (const attendee of attendees) {
+        const address = attendee.email?.trim().toLowerCase();
+        if (address && !recipients.has(address)) {
+          recipients.set(address, `${attendee.firstName} ${attendee.lastName}`.trim());
+        }
+      }
+      await Promise.all(
+        [...recipients.entries()].map(([address, name]) =>
+          this.email!.sendRegistrationSubmittedEmail(address, name, eventTitle, referenceNumber, 'guest'),
+        ),
+      );
+    } catch (err: unknown) {
+      // The proof is saved; a missing confirmation email must never fail the upload.
+      this.logger.warn({
+        msg: 'Could not send the submission email after a details-first upload',
+        registrationId,
+        // Only the error type: a provider message can contain the recipient address.
+        errType: err instanceof Error ? err.name : 'Error',
+      });
+    }
   }
 
   createForGuest(

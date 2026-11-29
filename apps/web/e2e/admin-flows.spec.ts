@@ -1132,3 +1132,102 @@ test.describe('Admin verification queue: no hidden date filter by default', () =
     await expect.poll(() => requests[requests.length - 1].searchParams.get('dateTo')).toBeNull();
   });
 });
+
+test.describe('Guest order recovery: organizer ownership link', () => {
+  test.skip(!HAS_ADMIN_CREDENTIALS, 'Admin test identity is not configured.');
+  test.skip(!IS_ADMIN_MOCKED, 'Uses mocked admin order data only.');
+
+  const REG_ID = 'registration-guest-link-1';
+  const fulfil = (route: import('@playwright/test').Route, data: unknown, status = 200) =>
+    route.fulfill({
+      status,
+      contentType: 'application/json',
+      body: JSON.stringify(status >= 400 ? { success: false, ...(data as object) } : { success: true, data }),
+    });
+  const guestOrder = (userId: string | null) => ({
+    id: REG_ID,
+    referenceNumber: 'AXN-2026-LINKQA',
+    status: 'rejected',
+    tierName: 'Balcony',
+    attendeeCount: 1,
+    attendeesCompletedAt: '2026-11-27T05:00:00.000Z',
+    subtotal: 500,
+    fees: 50,
+    discount: 0,
+    total: 550,
+    currency: 'PHP',
+    rejectionReason: 'Amount does not match',
+    verifiedAt: null,
+    createdAt: '2026-11-26T05:00:00.000Z',
+    holdExpiresAt: null,
+    userId,
+    user: null,
+    event: { title: 'QA Event', slug: 'qa-event', startsAt: '2027-02-06T11:00:00.000Z', venue: 'QA Hall', address: null, landmark: null },
+    attendees: [{ id: 'att-1', firstName: 'Pat', lastName: 'Lee', email: 'pat@example.com', phone: null, isLead: true, qrToken: null, checkedInAt: null }],
+    proofs: [],
+    lineItems: [],
+    verifiedBy: null,
+  });
+
+  test('a guest order offers the link, asks to confirm, sends the email typed, and reports it', async ({ adminPage: page }) => {
+    const sent: Array<Record<string, unknown>> = [];
+    await page.route(`**/api/v1/admin/registrations/${REG_ID}`, (route) => fulfil(route, guestOrder(null)));
+    await page.route(`**/api/v1/admin/registrations/${REG_ID}/ownership-link`, (route) => {
+      sent.push(route.request().postDataJSON() as Record<string, unknown>);
+      return fulfil(route, { message: 'Link sent', expiresInHours: 72 });
+    });
+    await gotoAdmin(page, `/admin/registrations/${REG_ID}`);
+
+    const card = page.getByTestId('ownership-link-card');
+    await expect(card).toContainText("Buyer can't open this order?");
+    await card.getByLabel("Buyer's email").fill(' Pat@Example.com ');
+    await card.getByRole('button', { name: 'Send ownership link' }).click();
+    await expect(page.getByText('Only send it to the person who paid.')).toBeVisible();
+    await page.getByRole('button', { name: 'Send link' }).click();
+
+    await expect(card.getByRole('status')).toContainText('Link sent to pat@example.com');
+    expect(sent).toEqual([{ email: 'pat@example.com' }]);
+  });
+
+  test('Cancel in the confirm dialog sends nothing; a released order shows no card', async ({ adminPage: page }) => {
+    let sends = 0;
+    await page.route(`**/api/v1/admin/registrations/${REG_ID}`, (route) => fulfil(route, guestOrder(null)));
+    await page.route(`**/api/v1/admin/registrations/${REG_ID}/ownership-link`, (route) => {
+      sends += 1;
+      return fulfil(route, { message: 'Link sent', expiresInHours: 72 });
+    });
+    await gotoAdmin(page, `/admin/registrations/${REG_ID}`);
+    const card = page.getByTestId('ownership-link-card');
+    await expect(card).toContainText('Send it to the email on the order');
+    await card.getByLabel("Buyer's email").fill('pat@example.com');
+    await card.getByRole('button', { name: 'Send ownership link' }).click();
+    await page.getByRole('button', { name: 'Cancel', exact: true }).click();
+    expect(sends).toBe(0);
+
+    await page.unroute(`**/api/v1/admin/registrations/${REG_ID}`);
+    await page.route(`**/api/v1/admin/registrations/${REG_ID}`, (route) => fulfil(route, { ...guestOrder(null), status: 'cancelled' }));
+    await page.reload();
+    await expect(page.getByText('AXN-2026-LINKQA')).toBeVisible();
+    await expect(page.getByTestId('ownership-link-card')).toHaveCount(0);
+  });
+
+  test('an order that already has an owner shows no link card', async ({ adminPage: page }) => {
+    await page.route(`**/api/v1/admin/registrations/${REG_ID}`, (route) => fulfil(route, guestOrder('user-1')));
+    await gotoAdmin(page, `/admin/registrations/${REG_ID}`);
+    await expect(page.getByText('AXN-2026-LINKQA')).toBeVisible();
+    await expect(page.getByTestId('ownership-link-card')).toHaveCount(0);
+  });
+
+  test('a refusal from the server is shown in plain words', async ({ adminPage: page }) => {
+    await page.route(`**/api/v1/admin/registrations/${REG_ID}`, (route) => fulfil(route, guestOrder(null)));
+    await page.route(`**/api/v1/admin/registrations/${REG_ID}/ownership-link`, (route) =>
+      fulfil(route, { statusCode: 429, message: 'Too many links were sent for this order today. Please try again tomorrow.' }, 429),
+    );
+    await gotoAdmin(page, `/admin/registrations/${REG_ID}`);
+    const card = page.getByTestId('ownership-link-card');
+    await card.getByLabel("Buyer's email").fill('pat@example.com');
+    await card.getByRole('button', { name: 'Send ownership link' }).click();
+    await page.getByRole('button', { name: 'Send link' }).click();
+    await expect(card.getByRole('alert')).toContainText('Too many links were sent for this order today');
+  });
+});

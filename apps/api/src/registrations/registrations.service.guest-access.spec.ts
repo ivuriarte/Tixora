@@ -157,6 +157,7 @@ describe('RegistrationsService guest access', () => {
       proofs: [],
       holdExpiresAt: null,
       resumeEmailSaved: false,
+      latePaymentAllowed: false,
     });
   });
 

@@ -1,8 +1,10 @@
 'use client';
 
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import { useQuery } from '@tanstack/react-query';
 import api from '@/lib/api';
+import { claimGuestOrders } from '@/lib/guestOrderClaim';
+import { useAuthStore } from '@/store/auth.store';
 import Navbar from '@/components/Navbar';
 import Footer from '@/components/marketing/Footer';
 import { ErrorState as QueryErrorState } from '@/components/ScreenState';
@@ -141,6 +143,36 @@ export default function MyEventsPage() {
       }),
   });
 
+  // Guest orders placed with this account's email (before signing up, or in another browser)
+  // are attached on arrival, then both lists are read again.
+  const userId = useAuthStore((state) => state.user?.id);
+  const claimedForRef = useRef<string | null>(null);
+  const [foundOrders, setFoundOrders] = useState(0);
+  useEffect(() => {
+    if (!userId || claimedForRef.current === userId) return;
+    claimedForRef.current = userId;
+    // Once per account per browser session, so the server's rate limit stays free for the order
+    // pages that really need it. Only a successful answer counts: a failed one is asked again.
+    const doneKey = `axon_guest_claim_done:${userId}`;
+    try {
+      if (window.sessionStorage.getItem(doneKey) === '1') return;
+    } catch {
+      // Storage blocked: ask anyway.
+    }
+    void claimGuestOrders().then(({ ids, failed }) => {
+      if (failed) return;
+      try {
+        window.sessionStorage.setItem(doneKey, '1');
+      } catch {
+        // Storage blocked: nothing to remember.
+      }
+      if (ids.length === 0) return;
+      setFoundOrders(ids.length);
+      void refetchRegistrations();
+      void refetchTickets();
+    });
+  }, [userId, refetchRegistrations, refetchTickets]);
+
   const { upcomingTickets, pastTickets } = useMemo(() => {
     const now = Date.now();
     const upcoming: AccountTicketSummary[] = [];
@@ -166,6 +198,12 @@ export default function MyEventsPage() {
             <h1 className="axon-display text-4xl text-[#1a0533] sm:text-5xl">My Events</h1>
             <p className="mt-2 text-sm text-[#6b5b8a]">Your tickets and registration history, all in one place.</p>
           </header>
+          {foundOrders > 0 && (
+            <p role="status" data-testid="found-guest-orders" className="mb-6 rounded-xl border border-emerald-200 bg-emerald-50 px-4 py-3 text-sm text-emerald-900">
+              We found {foundOrders === 1 ? 'an order' : `${foundOrders} orders`} you placed as a guest with this email and
+              added {foundOrders === 1 ? 'it' : 'them'} to your account.
+            </p>
+          )}
 
           {/* Segmented control */}
           <div role="tablist" aria-label="My events tabs" className="mb-7 inline-flex rounded-[40px] border border-[#e4dcf4] bg-white p-1">

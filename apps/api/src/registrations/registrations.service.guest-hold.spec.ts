@@ -364,6 +364,7 @@ describe('resumeGuest', () => {
   }
   const pendingRow = {
     id: REG,
+    status: 'pending_payment',
     guestAccessTokenHash: HASH,
     holdExpiresAt: new Date('2026-10-03T10:00:00.000Z'),
     event: { slug: 'glee-cabaret' },

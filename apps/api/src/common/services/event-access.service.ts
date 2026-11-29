@@ -99,6 +99,21 @@ export class EventAccessService {
     return this.assertEventCapability(eventId, user, 'workspace.manage');
   }
 
+  /** Registration access with a specific organizer capability (platform admins always pass). */
+  async assertRegistrationCapability(
+    registrationId: string,
+    user: JwtPayload,
+    capability: OrganizationCapability,
+  ): Promise<void> {
+    if (user.isAdmin) return;
+    const reg = await this.prisma.registration.findUnique({
+      where: { id: registrationId },
+      select: { eventId: true },
+    });
+    if (!reg) throw new NotFoundException('Registration not found');
+    await this.assertEventCapability(reg.eventId, user, capability);
+  }
+
   async assertRegistrationAccess(registrationId: string, user: JwtPayload): Promise<void> {
     if (user.isAdmin) return;
     const reg = await this.prisma.registration.findUnique({

@@ -17,6 +17,15 @@ import ConfirmModal from '@/components/ConfirmModal';
 import HoldBanner from '@/components/guest-hold/HoldBanner';
 import PayLaterCard from '@/components/guest-hold/PayLaterCard';
 import ReservationEndState, { type ReservationEndVariant } from '@/components/guest-hold/ReservationEndState';
+import SlowHandoff from '@/components/SlowHandoff';
+import { claimGuestOrder } from '@/lib/guestOrderClaim';
+
+/** Fields of the order this page reads beyond the shared Registration type. */
+type PaymentPageOrder = Registration & {
+  eventId?: string;
+  attendeesCompletedAt?: string | null;
+  latePaymentAllowed?: boolean;
+};
 import {
   classifyMissingReservation,
   forgetHold,
@@ -48,6 +57,8 @@ export default function PaymentStepPage() {
   const [organizer, setOrganizer] = useState<{ name: string; slug: string } | null>(null);
   const [cancelBusy, setCancelBusy] = useState(false);
   const [cancelProblem, setCancelProblem] = useState<'network' | 'proof' | 'throttled' | null>(null);
+  // Set once the proof is stored: the page then hands off to the next step (with a fallback).
+  const [handoff, setHandoff] = useState<{ href: string; message: string } | null>(null);
 
   // A logged-in visitor asked for a registration that is not theirs (the API answers 404 either
   // way). Show the clear screen. One extra event lookup, only here, finds the organizer page.
@@ -103,6 +114,26 @@ export default function PaymentStepPage() {
           // A background re-check (the hold timer reached zero) must never replace the
           // page with an error screen because of a momentary network problem.
         } else if (!guestToken && failure.status === 404) {
+          // A guest order made with this account's email is attached to the account, then read.
+          const claim = await claimGuestOrder(registrationId);
+          if (claim === 'failed') {
+            setError('We could not load your order. Check your connection and try again.');
+            return null;
+          }
+          if (claim === 'claimed') {
+            try {
+              const again = await api.get(`/registrations/${registrationId}`);
+              const body = again.data?.data ?? again.data;
+              setReg(body);
+              setError(null);
+              setHoldExpiresAt(typeof body?.holdExpiresAt === 'string' ? body.holdExpiresAt : null);
+              return body as Registration;
+            } catch {
+              // Attached to this account but not readable just now: Try again, not "not yours".
+              setError('We could not load your order. Check your connection and try again.');
+              return null;
+            }
+          }
           // Awaited so `loading` stays true (skeleton) until the screen is ready.
           await showNotYours();
         } else if (failure.status === 429) {
@@ -141,9 +172,11 @@ export default function PaymentStepPage() {
     // The on-screen timer can reach zero up to a second before the server's deadline, so ask
     // again shortly after the deadline instead of giving up on the first answer.
     for (let attempt = 0; attempt < 3; attempt += 1) {
-      const latest = await loadReservation(guestAccessToken, { quiet: true });
+      const latest = (await loadReservation(guestAccessToken, { quiet: true })) as PaymentPageOrder | null;
       if (latest?.status === 'cancelled') {
-        setEndState('expired');
+        // With the details already given (details-first), a late payment can still be taken.
+        if (!latest.latePaymentAllowed) setEndState('expired');
+        setCheckingHold(false);
         return;
       }
       if (!latest) break;
@@ -238,13 +271,25 @@ export default function PaymentStepPage() {
         value: totalPesos,
       });
     }
+    const order = reg as PaymentPageOrder | null;
+    if (order?.attendeesCompletedAt) {
+      // Details were given before paying (details-first, or a late payment): the order is complete.
+      setHandoff({
+        href: guestAccessToken
+          ? `/events/${slug}/register/complete?registrationId=${registrationId}&scenario=guest&reference=${encodeURIComponent(order.referenceNumber ?? '')}`
+          : `/registrations/${registrationId}`,
+        message: 'Payment proof received. Opening your confirmation…',
+      });
+      return;
+    }
     const guestQuery = guestAccessToken ? '&guest=1' : '';
     // Leave tierId out when unknown. An empty "tierId=" used to be read as a real (unknown) tier
     // and sent logged-in buyers back to the event page before the attendee-details step.
     const tierQuery = reg?.tierId ? `&tierId=${encodeURIComponent(reg.tierId)}` : '';
-    router.push(
-      `/events/${slug}/register?registrationId=${registrationId}${tierQuery}&qty=${reg?.attendeeCount ?? 1}${guestQuery}`,
-    );
+    setHandoff({
+      href: `/events/${slug}/register?registrationId=${registrationId}${tierQuery}&qty=${reg?.attendeeCount ?? 1}${guestQuery}`,
+      message: 'Payment proof received. Taking you to the attendee details…',
+    });
   };
 
   const copy = async (label: string, value: string) => {
@@ -262,6 +307,16 @@ export default function PaymentStepPage() {
       <main className="min-h-screen bg-gray-50 py-10">
         <div className="max-w-2xl mx-auto px-4 sm:px-6 space-y-4">
           <ScreenSkeleton rows={5} />
+        </div>
+      </main>
+    );
+  }
+
+  if (handoff) {
+    return (
+      <main className="min-h-screen bg-gray-50 py-10">
+        <div className="max-w-2xl mx-auto px-4 sm:px-6">
+          <SlowHandoff redirect message={handoff.message} continueHref={handoff.href} />
         </div>
       </main>
     );
@@ -294,12 +349,42 @@ export default function PaymentStepPage() {
   if (error || !reg) {
     return (
       <main className="min-h-screen bg-gray-50 py-10 flex items-center justify-center">
-        <div className="w-full max-w-lg px-4"><ErrorState title="Payment screen unavailable" message={error ?? 'This registration may have been removed or the link is incorrect.'} action={<button onClick={() => router.push(`/events/${slug}`)} className="axon-pill bg-primary text-xs text-white">Back to event</button>} /></div>
+        <div className="w-full max-w-lg px-4">
+          <ErrorState
+            title="Payment screen unavailable"
+            message={error ?? 'This registration may have been removed or the link is incorrect.'}
+            action={
+              <div className="flex flex-col items-center gap-2 sm:flex-row sm:justify-center">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setError(null);
+                    setLoading(true);
+                    void loadReservation(guestAccessToken);
+                  }}
+                  className="axon-pill min-h-[44px] bg-primary text-xs text-white"
+                >
+                  Try again
+                </button>
+                <button
+                  type="button"
+                  onClick={() => router.push(`/events/${slug}`)}
+                  className="axon-pill min-h-[44px] border-2 border-primary bg-white text-xs text-primary"
+                >
+                  Back to event
+                </button>
+              </div>
+            }
+          />
+        </div>
       </main>
     );
   }
 
-  if (reg.status === 'cancelled' && (guestAccessToken || sawHold.current)) {
+  const order = reg as PaymentPageOrder;
+  const latePayment = reg.status === 'cancelled' && order.latePaymentAllowed === true;
+
+  if (reg.status === 'cancelled' && !latePayment && (guestAccessToken || sawHold.current)) {
     return (
       <main className="min-h-screen bg-gray-50 py-10 flex items-center justify-center">
         <div className="w-full max-w-lg px-4">
@@ -312,16 +397,41 @@ export default function PaymentStepPage() {
   if (reg.status === 'proof_submitted') {
     const guestQuery = guestAccessToken ? '&guest=1' : '';
     const tierQuery = reg.tierId ? `&tierId=${encodeURIComponent(reg.tierId)}` : '';
-    router.replace(
-      `/events/${slug}/register?registrationId=${registrationId}${tierQuery}&qty=${reg.attendeeCount}${guestQuery}`,
+    return (
+      <main className="min-h-screen bg-gray-50 py-10">
+        <div className="max-w-2xl mx-auto px-4 sm:px-6">
+          <SlowHandoff
+            redirect
+            message="Your payment proof is in. Taking you to the attendee details…"
+            continueHref={`/events/${slug}/register?registrationId=${registrationId}${tierQuery}&qty=${reg.attendeeCount}${guestQuery}`}
+            continueLabel="Go to the attendee details"
+          />
+        </div>
+      </main>
     );
-    return null;
   }
 
-  if (reg.status !== 'pending_payment' && reg.status !== 'rejected') {
-    router.replace(guestAccessToken ? `/events/${slug}` : `/registrations/${registrationId}`);
-    return null;
+  if (reg.status !== 'pending_payment' && reg.status !== 'rejected' && !latePayment) {
+    // A guest whose order is complete (details given, proof in) goes to the confirmation page,
+    // never back to the event page, where they might think the upload failed and pay again.
+    const completeGuestOrder =
+      guestAccessToken && order.attendeesCompletedAt && ['pending_approval', 'verified'].includes(reg.status);
+    const nextHref = completeGuestOrder
+      ? `/events/${slug}/register/complete?registrationId=${registrationId}&scenario=guest&reference=${encodeURIComponent(reg.referenceNumber ?? '')}`
+      : guestAccessToken
+        ? `/events/${slug}`
+        : `/registrations/${registrationId}`;
+    return (
+      <main className="min-h-screen bg-gray-50 py-10">
+        <div className="max-w-2xl mx-auto px-4 sm:px-6">
+          <SlowHandoff redirect message="Opening your order…" continueHref={nextHref} />
+        </div>
+      </main>
+    );
   }
+
+  // Details given before paying: this page is step 2 of Details → Payment → Confirmation.
+  const detailsFirstOrder = Boolean(order.attendeesCompletedAt);
 
   const ev = reg.event;
   const inclusionItems = reg.lineItems?.filter((item) => item.kind === 'inclusion') ?? [];
@@ -340,8 +450,8 @@ export default function PaymentStepPage() {
     <main className="min-h-screen bg-gray-50 py-10">
       <div className="max-w-2xl mx-auto px-4 sm:px-6">
         <CheckoutStepper
-          current={hasAddOns ? 3 : 1}
-          flow="paid-payment-first"
+          current={hasAddOns ? 3 : detailsFirstOrder ? 2 : 1}
+          flow={detailsFirstOrder ? 'legacy' : 'paid-payment-first'}
           includesAddOns={hasAddOns}
         />
 
@@ -376,6 +486,16 @@ export default function PaymentStepPage() {
             · {ev.title}
           </p>
         </div>
+
+        {latePayment && (
+          <div className="mb-5 rounded-xl border border-amber-200 bg-amber-50 px-4 py-3 text-sm text-amber-900" role="status" data-testid="late-payment">
+            <p className="font-semibold">Your hold time ended and the seats went back on sale.</p>
+            <p className="mt-1 text-amber-800">
+              If you already paid, or want to pay now, upload your payment screenshot below. If the seats are still free,
+              your order goes straight to review. If they are gone, we tell you right away so you can contact the organizer.
+            </p>
+          </div>
+        )}
 
         {/* Guests and logged-in customers share the same hold banner and expired screen. */}
         {reg.status === 'pending_payment' && (
@@ -622,8 +742,9 @@ export default function PaymentStepPage() {
         <aside className="mb-5 rounded-xl border border-primary/20 bg-primary/5 px-4 py-3 text-sm text-gray-700">
           <p className="font-semibold text-gray-900">What happens next?</p>
           <p className="mt-1">
-            After your proof uploads, we will ask for the attendee details. You can review the
-            payment, attendees, and order total before final confirmation.
+            {detailsFirstOrder
+              ? 'Your attendee details are already saved. After your proof uploads, your order goes to the organizer for review, and your ticket is emailed once it is approved.'
+              : 'After your proof uploads, we will ask for the attendee details. You can review the payment, attendees, and order total before final confirmation.'}
           </p>
         </aside>
 

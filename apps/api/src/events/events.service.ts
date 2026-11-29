@@ -4,6 +4,8 @@ import {
   Injectable,
   NotFoundException,
 } from '@nestjs/common';
+import { isDetailsFirstEvent } from '../registrations/guest-order-recovery';
+import { admissionOrderFee } from '../common/pricing/admission-fee';
 import { ConfigService } from '@nestjs/config';
 import { Prisma } from '@prisma/client';
 import { PDFDocument, StandardFonts, rgb } from 'pdf-lib';
@@ -598,6 +600,13 @@ export class EventsService {
       name: tier.name,
       description: tier.description,
       price: event.isFree ? 0 : Number(tier.price),
+      // The service fee one order of this tier pays (same rule as checkout), so the event page
+      // shows the real total without computing prices in the browser.
+      orderFee: admissionOrderFee({
+        isFree: event.isFree,
+        unitPrice: event.isFree ? 0 : Number(tier.price),
+        platformFee: event.platformFee,
+      }),
       currency: tier.currency,
       totalQuantity: tier.totalQuantity,
       soldQuantity: tier.soldQuantity,
@@ -654,6 +663,10 @@ export class EventsService {
       paymentMethods: event.paymentMethods ?? null,
       isFree: event.isFree,
       platformFee: Number(event.platformFee ?? 50),
+      // Guest order recovery pilot: guests give details (and confirm their email) before paying.
+      guestDetailsFirst:
+        !event.isFree &&
+        isDetailsFirstEvent(this.config.get<string>('guestHold.detailsFirstEventIds'), event.id),
       landmark: event.landmark ?? null,
       latitude: event.latitude ? Number(event.latitude) : null,
       longitude: event.longitude ? Number(event.longitude) : null,

@@ -4,6 +4,7 @@ import { useEffect, useId, useRef } from 'react';
 import Link from 'next/link';
 import { useRouter } from 'next/navigation';
 import { EmptyState, ErrorState } from '@/components/ScreenState';
+import { signOutEverywhere } from '@/lib/signOut';
 
 export type ReservationEndVariant =
   | 'expired'
@@ -90,6 +91,10 @@ function NotYoursBody({ slug, organizer, helpId }: { slug: string; organizer?: {
               : 'Then get in touch with the people who run this event, using the page or post where you first found it.'}
           </p>
           <p>
+            <strong>If you used a different email for this registration:</strong> sign in with that email instead. It
+            appears as soon as you do. If it still doesn&apos;t, ask the organizer to send you a link to it.
+          </p>
+          <p>
             <strong>If you haven&apos;t paid yet:</strong> you can start again.
           </p>
         </>
@@ -113,9 +118,21 @@ function NotYoursBody({ slug, organizer, helpId }: { slug: string; organizer?: {
           )}
           <button
             type="button"
+            data-testid="notyours-other-email"
+            onClick={async () => {
+              const here = `${window.location.pathname}${window.location.search}`;
+              await signOutEverywhere();
+              router.push(`/auth/login?redirect=${encodeURIComponent(here)}`);
+            }}
+            className="axon-pill h-auto min-h-[44px] border-2 border-primary bg-white py-2.5 text-base normal-case tracking-normal text-primary"
+          >
+            Sign in with a different email
+          </button>
+          <button
+            type="button"
             onClick={() => router.push(`/events/${slug}`)}
             data-testid="notyours-start-again"
-            className="axon-pill min-h-[44px] border-2 border-primary bg-white text-base normal-case tracking-normal text-primary"
+            className="axon-pill h-auto min-h-[44px] border-2 border-primary bg-white py-2.5 text-base normal-case tracking-normal text-primary"
           >
             Start again
           </button>

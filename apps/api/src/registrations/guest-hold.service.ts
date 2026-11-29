@@ -2,6 +2,7 @@ import { Injectable, Logger, ServiceUnavailableException } from '@nestjs/common'
 import { ConfigService } from '@nestjs/config';
 import { createHmac, hkdfSync, timingSafeEqual } from 'crypto';
 import { RedisService } from '../redis/redis.service';
+import { isDetailsFirstEvent } from './guest-order-recovery';
 
 const HKDF_SALT = 'axon-tickets:guest-hold:v1';
 const TOKEN_INFO = 'axon:guest-resume:v1';
@@ -61,6 +62,14 @@ export class GuestHoldService {
   }
   get extendedHoldsPerIp(): number {
     return this.config.get<number>('guestHold.extendedPerIp') ?? 2;
+  }
+  /** Hours unpaid details are kept after a hold ends (late-payment window), then deleted. */
+  get unpaidRetentionHours(): number {
+    return this.config.get<number>('guestHold.unpaidRetentionHours') ?? 72;
+  }
+  /** Whether guests give details before paying for this event (pilot flag). */
+  isDetailsFirstEvent(eventId: string | null | undefined): boolean {
+    return isDetailsFirstEvent(this.config.get<string>('guestHold.detailsFirstEventIds'), eventId);
   }
 
   // ── Deadlines ────────────────────────────────────────────────────────────

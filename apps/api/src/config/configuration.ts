@@ -65,6 +65,10 @@ export default () => ({
     extendedHours: parseInt(process.env.GUEST_HOLD_EXTENDED_HOURS ?? '24', 10),
     perIp: parseInt(process.env.GUEST_HOLDS_PER_IP ?? '5', 10),
     extendedPerIp: parseInt(process.env.GUEST_EXTENDED_HOLDS_PER_IP ?? '2', 10),
+    // Guest order recovery: events (ids, or `*` for all) where a guest gives details before paying.
+    detailsFirstEventIds: process.env.GUEST_DETAILS_FIRST_EVENT_IDS ?? '',
+    // Unpaid details are kept this long after a hold ends (late-payment matching), then deleted.
+    unpaidRetentionHours: parseInt(process.env.GUEST_UNPAID_RETENTION_HOURS ?? '72', 10),
   },
 
   // Unpaid hold for a logged-in customer's checkout (uniform-holds-and-sold-vs-held spec).
