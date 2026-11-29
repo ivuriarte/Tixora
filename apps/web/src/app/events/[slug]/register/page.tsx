@@ -906,7 +906,8 @@ export default function RegisterPage() {
 
   // Is this registration the logged-in account's? 'idle' until a login, a registration id in the
   // address and no guest token are all present. 404 means it belongs to someone else (checkout dead end).
-  const [ownership, setOwnership] = useState<'idle' | 'checking' | 'ok' | 'notyours'>('idle');
+  // 'unverified' = the check could not be completed (network, rate limit): offer Try again.
+  const [ownership, setOwnership] = useState<'idle' | 'checking' | 'ok' | 'notyours' | 'unverified'>('idle');
   const ownershipCheckedRef = useRef<string | null>(null);
   const notOwnedTrackedRef = useRef(false);
   const [proofUploaded, setProofUploaded] = useState(false);
@@ -918,6 +919,12 @@ export default function RegisterPage() {
   const [orderTotalPesos, setOrderTotalPesos] = useState<number | null>(null);
   // The guest read of an existing order failed (details-first shows "Try again", not a wrong screen).
   const [guestReadFailed, setGuestReadFailed] = useState(false);
+  const [orderReference, setOrderReference] = useState('');
+  // The order id whose read has finished (with or without a result), so "still reading" and
+  // "there is nothing to read here" are never confused.
+  const [readOrderId, setReadOrderId] = useState<string | null>(null);
+  // The order id that has been read successfully: a later failed re-read keeps what is on screen.
+  const loadedOrderIdRef = useRef<string | null>(null);
 
   // Holds attendee data collected by GuestWizard so RegistrationForm can pre-fill after OTP success.
   const pendingGuestData = useRef<{
@@ -1010,20 +1017,24 @@ export default function RegisterPage() {
                       setOwnership('ok');
                       return again.data?.data ?? again.data;
                     } catch {
-                      // fall through to the clear screen
+                      setOwnership('unverified');
+                      return null;
                     }
                   }
-                  // A failed claim (network, rate limit) is not "not yours": carry on; the server
-                  // still refuses any save on an order that is not this account's.
-                  setOwnership(claim === 'failed' ? 'ok' : 'notyours');
+                  // A failed claim (network, rate limit) is not "not yours".
+                  setOwnership(claim === 'failed' ? 'unverified' : 'notyours');
                   return null;
                 });
             })()
           : Promise.resolve(null)
       : Promise.resolve(null);
 
+    // A re-read of an order already on screen (the hold timer ran out) that fails changes
+    // nothing, so what the buyer has typed is never thrown away.
+    const isReRead = Boolean(existingRegistrationId) && loadedOrderIdRef.current === existingRegistrationId;
     try {
       const [eventJson, regData] = await Promise.all([eventFetch, regFetch]);
+      if (isReRead && (!eventJson || !regData)) return;
       if (!eventJson) {
         if (existingRegistrationId) setLoadFailed(true);
         else router.replace(`/events/${params.slug}`);
@@ -1037,6 +1048,8 @@ export default function RegisterPage() {
       setOrderDetailsDone(Boolean(regData?.attendeesCompletedAt));
       setOrderHoldExpiresAt(typeof regData?.holdExpiresAt === 'string' ? regData.holdExpiresAt : null);
       setOrderTotalPesos(regData && Number.isFinite(Number(regData.total)) ? Number(regData.total) : null);
+      setOrderReference(typeof regData?.referenceNumber === 'string' ? regData.referenceNumber : '');
+      if (regData && existingRegistrationId) loadedOrderIdRef.current = existingRegistrationId;
 
       if (Array.isArray(regData?.attendees) && regData.attendees.length > 0) {
         const sorted = [...regData.attendees].sort(
@@ -1064,9 +1077,11 @@ export default function RegisterPage() {
         setInitialTotal(Number(regData.total ?? 0));
       }
     } catch {
+      if (isReRead) return;
       if (existingRegistrationId) setLoadFailed(true);
       else router.replace(`/events/${params.slug}`);
     } finally {
+      setReadOrderId(existingRegistrationId ?? null);
       setPageLoading(false);
     }
   }, [params.slug, existingRegistrationId, router, searchParams.guest]);
@@ -1109,7 +1124,7 @@ export default function RegisterPage() {
         // Same as on load: a guest order made with this account's email is attached, then read.
         const claim = await claimGuestOrder(existingRegistrationId);
         if (claim === 'failed') {
-          setOwnership('ok');
+          setOwnership('unverified');
           return;
         }
         if (claim === 'claimed') {
@@ -1121,7 +1136,8 @@ export default function RegisterPage() {
             setOwnership('ok');
             return;
           } catch {
-            // fall through
+            setOwnership('unverified');
+            return;
           }
         }
         setOwnership('notyours');
@@ -1158,6 +1174,7 @@ export default function RegisterPage() {
             !ownershipPending &&
             ownership !== 'checking' &&
             ownership !== 'notyours' &&
+            ownership !== 'unverified' &&
             !resolveTier(event, tierLookupId, searchParams.tierId, orderTier, qty)
           ? 'tier_missing'
           : null;
@@ -1374,6 +1391,25 @@ export default function RegisterPage() {
     );
   }
 
+  if (ownership === 'unverified') {
+    return (
+      <main className="min-h-screen bg-gray-50 py-10">
+        <div className="max-w-2xl mx-auto px-4 sm:px-6">
+          <h1 className="sr-only">Your registration</h1>
+          <ErrorState
+            title="We couldn't check your registration"
+            message="Check your connection, wait a moment, then try again. If you already paid, don't pay again."
+            action={
+              <button type="button" onClick={() => window.location.reload()} className="axon-pill min-h-[44px] bg-primary text-xs text-white">
+                Try again
+              </button>
+            }
+          />
+        </div>
+      </main>
+    );
+  }
+
   const tier = resolveTier(event, tierLookupId, searchParams.tierId, orderTier, qty);
   const subEvents: AgendaSubEvent[] = Array.isArray(event.agenda)
     ? event.agenda
@@ -1448,11 +1484,33 @@ export default function RegisterPage() {
   );
   // Guest order recovery pilot: a guest gives details (and confirms the email) before paying.
   const guestDetailsFirst = Boolean(isPaidEvent && event.guestDetailsFirst && !isAuthenticated && !hasOptionalInclusions);
+  // Where a guest's existing paid order belongs, decided from the order itself so it still holds
+  // if the pilot is switched off while someone is half way through.
+  const guestPaidOrder = Boolean(isPaidEvent && guestAccessToken && existingRegistrationId);
   const detailsFirstOrder = Boolean(
-    guestDetailsFirst && guestAccessToken && existingRegistrationId && !proofUploaded &&
-      (orderStatus === 'pending_payment' || orderStatus === 'cancelled'),
+    guestDetailsFirst && guestPaidOrder && !proofUploaded && !orderDetailsDone && orderStatus === 'pending_payment',
   );
-  const paymentHref = existingRegistrationId ? `/events/${event.slug}/register/payment/${existingRegistrationId}` : `/events/${event.slug}`;
+  const paymentHref = `/events/${event.slug}/register/payment/${existingRegistrationId ?? ''}`;
+  let guestHandoff: { href: string; message: string; label: string } | null = null;
+  if (guestPaidOrder && orderDetailsDone && (orderStatus === 'pending_approval' || orderStatus === 'verified')) {
+    // Finished (for example after pressing Back): never ask for payment or details again.
+    guestHandoff = {
+      href: `/events/${event.slug}/register/complete?registrationId=${existingRegistrationId}&scenario=guest&reference=${encodeURIComponent(orderReference)}`,
+      message: 'Opening your confirmation…',
+      label: 'Go to the confirmation',
+    };
+  } else if (
+    guestPaidOrder &&
+    ((orderDetailsDone && ['pending_payment', 'cancelled', 'rejected'].includes(orderStatus ?? '')) ||
+      (!proofUploaded && (orderStatus === 'cancelled' || (orderStatus === 'pending_payment' && !guestDetailsFirst))))
+  ) {
+    // Nothing to fill in here: the payment page decides what is next (pay, re-upload, ended).
+    guestHandoff = { href: paymentHref, message: 'Taking you to the payment page…', label: 'Go to the payment page' };
+  }
+  // Details-first: the guest's order, before anything about it is known.
+  const awaitingGuestOrder = Boolean(
+    guestDetailsFirst && existingRegistrationId && searchParams.guest === '1' && orderStatus === null,
+  );
 
   return (
     <main className="min-h-screen bg-gray-50 py-10">
@@ -1559,8 +1617,21 @@ export default function RegisterPage() {
               </div>
             )}
           </div>
-        ) : guestDetailsFirst && existingRegistrationId && searchParams.guest === '1' && orderStatus === null ? (
-          guestReadFailed ? (
+        ) : awaitingGuestOrder ? (
+          readOrderId === existingRegistrationId && !guestAccessToken ? (
+            // The private key to this order lives only in the browser that started it.
+            <div data-testid="guest-order-elsewhere">
+              <ErrorState
+                title="This reservation isn't open in this browser"
+                message="It opens in the browser where you started it. If you already entered your details, use the payment link we emailed you. If you haven't paid, you can start again from the event page. If you already paid, don't pay again."
+                action={
+                  <Link href={`/events/${event.slug}`} className="axon-pill min-h-[44px] bg-primary text-xs text-white">
+                    Back to event
+                  </Link>
+                }
+              />
+            </div>
+          ) : guestReadFailed ? (
             <ErrorState
               title="We couldn't open your reservation"
               message="Check your connection and try again. Your seats are still held."
@@ -1583,31 +1654,28 @@ export default function RegisterPage() {
               <p role="status" className="mt-2 text-sm text-gray-600">Opening your reservation…</p>
             </div>
           )
+        ) : guestHandoff ? (
+          <SlowHandoff redirect message={guestHandoff.message} continueHref={guestHandoff.href} continueLabel={guestHandoff.label} />
         ) : detailsFirstOrder ? (
-          orderDetailsDone || orderStatus === 'cancelled' ? (
-            // Details already confirmed (or the hold ended): the payment page decides what is next.
-            <SlowHandoff redirect message="Taking you to the payment page…" continueHref={paymentHref} continueLabel="Go to the payment page" />
-          ) : (
-            <div className="space-y-4">
-              <HoldBanner
-                deadlineIso={orderHoldExpiresAt}
-                onExpired={() => {
-                  // Ask the server (it may hold the seats a few minutes longer); a released hold
-                  // then goes to the payment page, which explains what is still possible.
-                  void loadPage();
-                }}
-              />
-              <RegistrationForm
-                {...registrationFormProps}
-                initialAttendees={initialAttendees}
-                initialNotes={initialNotes}
-                guestAccessToken={guestAccessToken ?? undefined}
-                checkoutMode="guest"
-                detailsFirst
-                onCheckoutStageChange={setPaidCheckoutStage}
-              />
-            </div>
-          )
+          <div className="space-y-4">
+            <HoldBanner
+              deadlineIso={orderHoldExpiresAt}
+              onExpired={() => {
+                // Ask the server (it may hold the seats a few minutes longer); a released hold
+                // then goes to the payment page, which explains what is still possible.
+                void loadPage();
+              }}
+            />
+            <RegistrationForm
+              {...registrationFormProps}
+              initialAttendees={initialAttendees}
+              initialNotes={initialNotes}
+              guestAccessToken={guestAccessToken ?? undefined}
+              checkoutMode="guest"
+              detailsFirst
+              onCheckoutStageChange={setPaidCheckoutStage}
+            />
+          </div>
         ) : guestAccessToken && existingRegistrationId ? (
           !isPaidEvent ? (
             <RegistrationForm

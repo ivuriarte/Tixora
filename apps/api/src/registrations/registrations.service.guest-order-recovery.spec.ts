@@ -196,6 +196,80 @@ describe('requestGuestConfirmationCode: before payment only on a flagged event w
   });
 });
 
+describe('code emails before payment are capped per address, per event', () => {
+  const OTHER_REG = '4a2b1c9d-5e4f-4061-9b7a-8c9d1e2f3a4b';
+  function setup() {
+    const ctx = makeService({ 'guestHold.detailsFirstEventIds': 'event-pilot,event-two' });
+    ctx.prisma.registration.findFirst.mockResolvedValue({ id: REG, guestAccessTokenHash: HASH });
+    let eventId = 'event-pilot';
+    ctx.prisma.registration.findUnique.mockImplementation(async () => ({
+      status: 'pending_payment',
+      total: 550,
+      attendeesCompletedAt: null,
+      eventId,
+      holdExpiresAt: new Date(NOW.getTime() + 30 * 60_000),
+    }));
+    const base = `guest-checkout-otp-recipient:event-pilot:${sha(EMAIL)}`;
+    /** A fresh request: the per-order cooldown and hourly cap are not what is under test here. */
+    const send = async (ip: string, id = REG) => {
+      for (const key of [...ctx.redis.store.keys()]) {
+        if (key.startsWith('guest-checkout-otp-cooldown:') || key.startsWith('guest-checkout-otp-sends:')) {
+          ctx.redis.store.delete(key);
+        }
+      }
+      return ctx.service.requestGuestConfirmationCode(id, TOKEN, EMAIL, ip);
+    };
+    return { ...ctx, base, send, useEvent: (next: string) => { eventId = next; } };
+  }
+
+  it('stops one connection at 6 a day, and still lets the real buyer on another connection get a code', async () => {
+    const { send, redis, base, email } = setup();
+    for (let i = 0; i < 6; i += 1) await send('203.0.113.9', OTHER_REG);
+    for (let i = 0; i < 5; i += 1) {
+      await expect(send('203.0.113.9', OTHER_REG)).rejects.toMatchObject({ status: 429 });
+    }
+    // The refused requests used none of the address's overall allowance.
+    expect(redis.store.get(base)).toBe('6');
+    await expect(send('198.51.100.7')).resolves.toBeDefined();
+    expect(email.sendOtpEmail).toHaveBeenCalledTimes(7);
+  });
+
+  it('stops everyone at 18 a day for one address on one event, and does not carry to another event', async () => {
+    const { send, useEvent } = setup();
+    for (let i = 0; i < 18; i += 1) await send(`198.51.100.${Math.floor(i / 6)}`);
+    await expect(send('198.51.100.200')).rejects.toMatchObject({ status: 429 });
+    useEvent('event-two');
+    await expect(send('198.51.100.200')).resolves.toBeDefined();
+  });
+
+  it('gives the allowance back when the send fails', async () => {
+    const { send, redis, base, email } = setup();
+    email.sendOtpEmail.mockResolvedValue(false);
+    await expect(send('203.0.113.9')).rejects.toBeInstanceOf(BadRequestException);
+    expect(redis.store.get(base)).toBe('0');
+    expect(redis.store.get(`${base}:${sha('203.0.113.9')}`)).toBe('0');
+    expect(redis.store.get(`guest-checkout-otp-sends:${REG}`)).toBe('0');
+  });
+
+  it('uses none of the allowance when the request is refused by the cooldown', async () => {
+    const { service, redis, base, send } = setup();
+    await send('203.0.113.9');
+    await expect(
+      service.requestGuestConfirmationCode(REG, TOKEN, EMAIL, '203.0.113.9'),
+    ).rejects.toBeInstanceOf(BadRequestException);
+    expect(redis.store.get(base)).toBe('1');
+  });
+
+  it('does not count codes asked for after payment', async () => {
+    const { service, prisma, redis, base } = setup();
+    prisma.registration.findUnique.mockImplementation(async () => ({
+      status: 'proof_submitted', total: 550, attendeesCompletedAt: null, eventId: 'event-pilot', holdExpiresAt: null,
+    }));
+    await service.requestGuestConfirmationCode(REG, TOKEN, EMAIL, '203.0.113.9');
+    expect(redis.store.get(base)).toBeUndefined();
+  });
+});
+
 describe('confirmGuestCheckout before payment (details-first)', () => {
   const CODE = '123456';
   let codeHash: string;
@@ -601,6 +675,7 @@ describe('details-first save racing the hold cleanup', () => {
       id: REG,
       userId: null,
       status: 'pending_payment', // read just before the cleanup ran
+      holdExpiresAt: new Date(NOW.getTime() + 60_000),
       attendeeCount: 1,
       attendees: [],
       attendeesCompletedAt: null,
@@ -624,5 +699,35 @@ describe('details-first save racing the hold cleanup', () => {
       expect.objectContaining({ where: expect.objectContaining({ status: 'pending_payment', holdExpiresAt: { gt: NOW } }) }),
     );
     expect(tx.registration.update).not.toHaveBeenCalled();
+  });
+
+  it('keeps the old behaviour for an unpaid order that has no hold deadline (legacy guest path)', async () => {
+    const { service, prisma } = makeService();
+    prisma.registration.findFirst.mockResolvedValue({
+      id: REG,
+      userId: null,
+      status: 'pending_payment',
+      holdExpiresAt: null,
+      attendeeCount: 1,
+      attendees: [],
+      attendeesCompletedAt: null,
+      total: 550,
+      referenceNumber: 'AXN-2026-OLD',
+      event: { id: 'event-other', title: 'Sample Event', slug: 'sample', eventType: 'standard', runningConfig: null, startsAt: new Date('2027-02-06T11:00:00.000Z') },
+    });
+    const tx = {
+      attendee: { createMany: jest.fn().mockResolvedValue({ count: 1 }) },
+      registration: { updateMany: jest.fn(), update: jest.fn().mockRejectedValue(new Error('stop after the write')) },
+    };
+    prisma.$transaction.mockImplementation((callback: (client: typeof tx) => Promise<unknown>) => callback(tx));
+    const save = (service as unknown as {
+      updateAttendeesForRegistration: (...args: unknown[]) => Promise<unknown>;
+    }).updateAttendeesForRegistration.bind(service);
+
+    await expect(
+      save(REG, null, { attendees: [{ email: EMAIL, firstName: 'Pat', lastName: 'Lee' }] }),
+    ).rejects.toThrow('stop after the write');
+    expect(tx.registration.update).toHaveBeenCalled();
+    expect(tx.registration.updateMany).not.toHaveBeenCalled();
   });
 });

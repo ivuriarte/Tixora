@@ -1,9 +1,10 @@
 'use client';
 
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import { useQuery } from '@tanstack/react-query';
 import api from '@/lib/api';
 import { claimGuestOrders } from '@/lib/guestOrderClaim';
+import { useAuthStore } from '@/store/auth.store';
 import Navbar from '@/components/Navbar';
 import Footer from '@/components/marketing/Footer';
 import { ErrorState as QueryErrorState } from '@/components/ScreenState';
@@ -143,28 +144,34 @@ export default function MyEventsPage() {
   });
 
   // Guest orders placed with this account's email (before signing up, or in another browser)
-  // are attached on arrival, then both lists are read again. Once per visit.
+  // are attached on arrival, then both lists are read again.
+  const userId = useAuthStore((state) => state.user?.id);
+  const claimedForRef = useRef<string | null>(null);
   const [foundOrders, setFoundOrders] = useState(0);
   useEffect(() => {
-    // Once per browser session (not on every visit), so the server's rate limit stays free for
-    // the order pages that really need it.
+    if (!userId || claimedForRef.current === userId) return;
+    claimedForRef.current = userId;
+    // Once per account per browser session, so the server's rate limit stays free for the order
+    // pages that really need it. Only a successful answer counts: a failed one is asked again.
+    const doneKey = `axon_guest_claim_done:${userId}`;
     try {
-      if (window.sessionStorage.getItem('axon_guest_claim_done') === '1') return;
-      window.sessionStorage.setItem('axon_guest_claim_done', '1');
+      if (window.sessionStorage.getItem(doneKey) === '1') return;
     } catch {
       // Storage blocked: ask anyway.
     }
-    let active = true;
-    void claimGuestOrders().then(({ ids }) => {
-      if (!active || ids.length === 0) return;
+    void claimGuestOrders().then(({ ids, failed }) => {
+      if (failed) return;
+      try {
+        window.sessionStorage.setItem(doneKey, '1');
+      } catch {
+        // Storage blocked: nothing to remember.
+      }
+      if (ids.length === 0) return;
       setFoundOrders(ids.length);
       void refetchRegistrations();
       void refetchTickets();
     });
-    return () => {
-      active = false;
-    };
-  }, [refetchRegistrations, refetchTickets]);
+  }, [userId, refetchRegistrations, refetchTickets]);
 
   const { upcomingTickets, pastTickets } = useMemo(() => {
     const now = Date.now();

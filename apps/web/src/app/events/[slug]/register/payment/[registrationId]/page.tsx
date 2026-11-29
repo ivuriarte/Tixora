@@ -129,7 +129,9 @@ export default function PaymentStepPage() {
               setHoldExpiresAt(typeof body?.holdExpiresAt === 'string' ? body.holdExpiresAt : null);
               return body as Registration;
             } catch {
-              // fall through to the clear screen
+              // Attached to this account but not readable just now: Try again, not "not yours".
+              setError('We could not load your order. Check your connection and try again.');
+              return null;
             }
           }
           // Awaited so `loading` stays true (skeleton) until the screen is ready.
@@ -347,7 +349,34 @@ export default function PaymentStepPage() {
   if (error || !reg) {
     return (
       <main className="min-h-screen bg-gray-50 py-10 flex items-center justify-center">
-        <div className="w-full max-w-lg px-4"><ErrorState title="Payment screen unavailable" message={error ?? 'This registration may have been removed or the link is incorrect.'} action={<button onClick={() => router.push(`/events/${slug}`)} className="axon-pill bg-primary text-xs text-white">Back to event</button>} /></div>
+        <div className="w-full max-w-lg px-4">
+          <ErrorState
+            title="Payment screen unavailable"
+            message={error ?? 'This registration may have been removed or the link is incorrect.'}
+            action={
+              <div className="flex flex-col items-center gap-2 sm:flex-row sm:justify-center">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setError(null);
+                    setLoading(true);
+                    void loadReservation(guestAccessToken);
+                  }}
+                  className="axon-pill min-h-[44px] bg-primary text-xs text-white"
+                >
+                  Try again
+                </button>
+                <button
+                  type="button"
+                  onClick={() => router.push(`/events/${slug}`)}
+                  className="axon-pill min-h-[44px] border-2 border-primary bg-white text-xs text-primary"
+                >
+                  Back to event
+                </button>
+              </div>
+            }
+          />
+        </div>
       </main>
     );
   }

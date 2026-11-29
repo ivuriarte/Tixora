@@ -52,7 +52,10 @@ const GUEST_CHECKOUT_OTP_COOLDOWN_SECONDS = 60;
 /** Most codes one order may request per hour, across every address it tries. */
 const GUEST_CHECKOUT_OTP_MAX_SENDS_PER_HOUR = 6;
 /** Details-first: most codes one email address may receive per day before any payment. */
-const GUEST_CHECKOUT_CODES_PER_RECIPIENT_PER_DAY = 10;
+const GUEST_CHECKOUT_CODES_PER_RECIPIENT_PER_DAY = 18;
+// One connection may use only part of an address's daily allowance, so a stranger who knows
+// someone's email cannot use it all up and lock the real buyer out.
+const GUEST_CHECKOUT_CODES_PER_RECIPIENT_PER_SOURCE_PER_DAY = 6;
 /**
  * How long the request waits for the mail server before giving the buyer an answer. Below the
  * platform's 30 s function limit, so a slow mail server never turns into a gateway timeout.
@@ -919,6 +922,7 @@ export class RegistrationsService {
     id: string,
     token: string | undefined,
     email: string,
+    ip = '',
   ) {
     await this.assertGuestAccess(id, token);
     const registration = await this.prisma.registration.findUnique({
@@ -959,16 +963,6 @@ export class RegistrationsService {
         conflicts,
       });
     }
-    if (registration.status === 'pending_payment') {
-      // Before payment a hold costs nothing, so cap code emails per recipient (keyed by hash).
-      const perRecipient = await this.redis.incrementWithTtl(`guest-checkout-otp-recipient:${emailHash}`, 86_400);
-      if (perRecipient.count > GUEST_CHECKOUT_CODES_PER_RECIPIENT_PER_DAY) {
-        throw new HttpException(
-          { message: 'Too many codes were sent to this email today. Please try again tomorrow.', code: 'OTP_SEND_LIMIT', retryAfterSeconds: perRecipient.ttlSeconds },
-          HttpStatus.TOO_MANY_REQUESTS,
-        );
-      }
-    }
     const accepted = await this.redis.setIfNotExists(
       cooldownKey,
       '1',
@@ -978,6 +972,9 @@ export class RegistrationsService {
       throw await this.guestCooldownError(await this.redis.ttl(cooldownKey), otpKey, emailHash);
     }
     let code: string;
+    // Counters charged for this request; all are given back when no code goes out.
+    const charged: string[] = [];
+    const refund = () => Promise.all(charged.map((key) => this.redis.decrementIfPositive(key)));
     try {
       const sends = await this.redis.incrementWithTtl(sendsKey, 3600);
       if (sends.count > GUEST_CHECKOUT_OTP_MAX_SENDS_PER_HOUR) {
@@ -989,6 +986,12 @@ export class RegistrationsService {
           },
           HttpStatus.TOO_MANY_REQUESTS,
         );
+      }
+      charged.push(sendsKey);
+
+      if (registration.status === 'pending_payment') {
+        // Before payment a hold costs nothing, so code emails are also capped per recipient.
+        await this.chargeRecipientCodeCaps(registration.eventId, emailHash, ip, charged);
       }
 
       code = randomInt(0, 1_000_000).toString().padStart(6, '0');
@@ -1002,6 +1005,7 @@ export class RegistrationsService {
       // Nothing was sent, so the wait must not outlive this request (a Redis or hashing failure
       // would otherwise block this address for a minute with no code on its way).
       await this.redis.del(cooldownKey).catch(() => undefined);
+      await refund().catch(() => undefined);
       throw error;
     }
 
@@ -1010,7 +1014,7 @@ export class RegistrationsService {
       await Promise.all([
         this.redis.del(otpKey),
         this.redis.del(cooldownKey),
-        this.redis.decrementIfPositive(sendsKey),
+        refund(),
       ]);
       throw new BadRequestException('Could not send code right now. Please try again.');
     }
@@ -1028,6 +1032,33 @@ export class RegistrationsService {
       message: 'If the address is valid, a confirmation code has been sent.',
       retryAfterSeconds: GUEST_CHECKOUT_OTP_COOLDOWN_SECONDS,
     };
+  }
+
+  /**
+   * Daily code caps for an address on one event: a tighter one per connection, then one overall.
+   * Every key charged is pushed onto `charged` so the caller can give it back.
+   */
+  private async chargeRecipientCodeCaps(
+    eventId: string,
+    emailHash: string,
+    ip: string,
+    charged: string[],
+  ) {
+    const base = `guest-checkout-otp-recipient:${eventId}:${emailHash}`;
+    const caps = [
+      { key: `${base}:${this.hashGuestEmail(ip || 'unknown')}`, max: GUEST_CHECKOUT_CODES_PER_RECIPIENT_PER_SOURCE_PER_DAY },
+      { key: base, max: GUEST_CHECKOUT_CODES_PER_RECIPIENT_PER_DAY },
+    ];
+    for (const cap of caps) {
+      const used = await this.redis.incrementWithTtl(cap.key, 86_400);
+      charged.push(cap.key);
+      if (used.count > cap.max) {
+        throw new HttpException(
+          { message: 'Too many codes were sent to this email today. Please try again tomorrow.', code: 'OTP_SEND_LIMIT', retryAfterSeconds: used.ttlSeconds },
+          HttpStatus.TOO_MANY_REQUESTS,
+        );
+      }
+    }
   }
 
   private async guestCooldownError(remaining: number, otpKey: string, emailHash: string) {
@@ -2421,7 +2452,7 @@ export class RegistrationsService {
             ? { partnerConsent: true, partnerConsentAt: new Date() }
             : {}),
         };
-        if (userId === null && reg.status === 'pending_payment') {
+        if (userId === null && reg.status === 'pending_payment' && reg.holdExpiresAt) {
           // Details-first: only while the hold is still live. If the cleanup released it a moment
           // ago, roll everything back (the caller gives the code back) instead of saving details
           // onto a released order.

@@ -154,9 +154,10 @@ export class RegistrationsController {
   requestGuestConfirmationCode(
     @Param('id') id: string,
     @Body() dto: RequestGuestCheckoutCodeDto,
+    @Req() req: Request,
     @Headers('x-registration-token') token?: string,
   ) {
-    return this.registrationsService.requestGuestConfirmationCode(id, token, dto.email);
+    return this.registrationsService.requestGuestConfirmationCode(id, token, dto.email, this.clientIp(req));
   }
 
   @Public()

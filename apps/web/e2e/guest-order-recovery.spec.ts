@@ -107,9 +107,11 @@ async function installApi(
     claimFails?: boolean;
     /** Holds the guest read back (ms), to prove nothing wrong flashes meanwhile. */
     guestReadDelayMs?: number;
+    /** Every guest read after this many fails, as on a dropped connection. */
+    guestReadFailsAfter?: number;
   } = {},
 ) {
-  const { detailsFirst = true, loggedIn = false, ownedAfterClaim = false, ownershipClaim = 'ok', claimFails = false, guestReadDelayMs = 0 } = options;
+  const { detailsFirst = true, loggedIn = false, ownedAfterClaim = false, ownershipClaim = 'ok', claimFails = false, guestReadDelayMs = 0, guestReadFailsAfter } = options;
   const order: OrderState = {
     status: 'pending_payment',
     attendees: [],
@@ -134,6 +136,7 @@ async function installApi(
     ownershipClaims: [] as string[],
     claimed: false,
     memberCreates: 0,
+    guestReads: 0,
   };
   await page.route(API_PATTERN, async (route) => {
     const request = route.request();
@@ -155,6 +158,8 @@ async function installApi(
       return json(route, { ...snapshot(order), guestAccessToken: GUEST_TOKEN }, 201);
     }
     if (path.endsWith(`/registrations/guest/${REGISTRATION_ID}`) && method === 'GET') {
+      seen.guestReads += 1;
+      if (guestReadFailsAfter !== undefined && seen.guestReads > guestReadFailsAfter) return route.abort('connectionreset');
       if (guestReadDelayMs) await new Promise((resolve) => setTimeout(resolve, guestReadDelayMs));
       return json(route, snapshot(order));
     }
@@ -282,7 +287,53 @@ test.describe('details-first checkout (pilot)', () => {
     await chooseProof(page);
     await expect(page).toHaveURL(/register\/complete\?.*scenario=guest/);
     expect(seen.uploads).toBe(1);
+
+    // Back must never ask for payment or details again.
+    await page.goBack();
+    await expect(page).toHaveURL(/register\/complete\?.*scenario=guest/);
+    await expect(page.getByRole('heading', { name: 'Payment proof received' })).toHaveCount(0);
     expectNoUnexpectedErrors(diagnostics);
+  });
+
+  test('opened where the private key is missing (another browser), it says so instead of spinning', async ({ page }) => {
+    const { seen } = await installApi(page, { detailsFirst: true });
+    await page.goto(`/events/${EVENT_SLUG}/register?registrationId=${REGISTRATION_ID}&tierId=${TIER_ID}&qty=1&guest=1`);
+    const elsewhere = page.getByTestId('guest-order-elsewhere');
+    await expect(elsewhere).toContainText("isn't open in this browser");
+    await expect(elsewhere).toContainText("don't pay again");
+    await expect(elsewhere.getByRole('link', { name: 'Back to event' })).toHaveAttribute('href', `/events/${EVENT_SLUG}`);
+    await expect(page.getByText('Opening your reservation…')).toHaveCount(0);
+    await expect(page.getByRole('heading', { name: 'Payment proof received' })).toHaveCount(0);
+    expect(seen.intents).toBe(0);
+  });
+
+  test('details already given with the pilot since switched off still go to the payment page', async ({ page }) => {
+    await guestToken(page);
+    await installApi(page, {
+      detailsFirst: false,
+      order: {
+        attendeesCompletedAt: new Date().toISOString(),
+        attendees: [{ id: 'a1', firstName: 'Pat', lastName: 'Lee', email: 'buyer@example.com', isLead: true }],
+      },
+    });
+    await page.goto(`/events/${EVENT_SLUG}/register?registrationId=${REGISTRATION_ID}&tierId=${TIER_ID}&qty=1&guest=1`);
+    await expect(page).toHaveURL(new RegExp(`/register/payment/${REGISTRATION_ID}$`));
+    await expect(page.getByRole('heading', { name: 'Complete Your Payment' })).toBeVisible();
+  });
+
+  test('the timer running out on a dropped connection keeps what the buyer typed', async ({ page }) => {
+    await guestToken(page);
+    const { seen } = await installApi(page, {
+      detailsFirst: true,
+      guestReadFailsAfter: 1,
+      order: { holdExpiresAt: new Date(Date.now() + 12_000).toISOString() },
+    });
+    await page.goto(`/events/${EVENT_SLUG}/register?registrationId=${REGISTRATION_ID}&tierId=${TIER_ID}&qty=1&guest=1`);
+    await page.getByLabel('First Name *', { exact: true }).fill('Pat');
+    await expect.poll(() => seen.guestReads, { timeout: 25_000 }).toBeGreaterThan(1);
+    await page.waitForTimeout(1000);
+    await expect(page.getByLabel('First Name *', { exact: true })).toHaveValue('Pat');
+    await expect(page.getByText("We couldn't open the last step")).toHaveCount(0);
   });
 
   test('nothing wrong flashes while the reservation loads (no "Payment proof received", no account choice)', async ({ page }) => {
@@ -341,6 +392,17 @@ test.describe('payment page', () => {
     await expect(page.getByTestId('late-payment')).toHaveCount(0);
   });
 
+  test('a failed claim offers Try again here too, and Try again asks the server again', async ({ page }) => {
+    const { seen } = await installApi(page, { loggedIn: true, ownedAfterClaim: true, claimFails: true });
+    await page.goto(`/events/${EVENT_SLUG}/register/payment/${REGISTRATION_ID}`);
+    await expect(page.getByText('Payment screen unavailable')).toBeVisible();
+    await expect(page.getByTestId('reservation-notyours')).toHaveCount(0);
+    const before = seen.claims;
+    await page.getByRole('button', { name: 'Try again' }).click();
+    await expect.poll(() => seen.claims).toBeGreaterThan(before);
+    await expect(page.getByRole('button', { name: 'Try again' })).toBeVisible();
+  });
+
   test('a paid order is handed to the details step with a visible way forward (never a blank page)', async ({ page }) => {
     await guestToken(page);
     await installApi(page, { detailsFirst: false, order: { status: 'proof_submitted', proofs: [{ id: 'p', status: 'pending' }] } });
@@ -393,6 +455,14 @@ test.describe('order page for a signed-in buyer', () => {
     await page.goto(`/registrations/${REGISTRATION_ID}`);
     await expect(page.getByRole('button', { name: 'Try again' })).toBeVisible();
     await expect(page.getByTestId('order-not-on-account')).toHaveCount(0);
+  });
+
+  test('a failed claim on the details step offers Try again, never an empty form', async ({ page }) => {
+    await installApi(page, { loggedIn: true, ownedAfterClaim: true, claimFails: true });
+    await page.goto(`/events/${EVENT_SLUG}/register?registrationId=${REGISTRATION_ID}&tierId=${TIER_ID}&qty=1`);
+    await expect(page.getByText("We couldn't check your registration")).toBeVisible();
+    await expect(page.getByRole('button', { name: 'Try again' })).toBeVisible();
+    await expect(page.getByLabel('First Name *', { exact: true })).toHaveCount(0);
   });
 
   test('a paid order without attendee details asks for them, with a link to the details step', async ({ page }) => {
@@ -465,10 +535,19 @@ test.describe('My Events', () => {
     await page.goto('/account/tickets');
     await expect(page.getByTestId('found-guest-orders')).toContainText('We found an order you placed as a guest');
     expect(seen.claims).toBe(1);
-    // Once per visit: going back to the page does not ask again.
+    // Once per browser session: going back to the page does not ask again.
     await page.reload();
     await expect(page.getByRole('heading', { name: 'My Events' })).toBeVisible();
     await page.waitForTimeout(500);
     expect(seen.claims).toBe(1);
+  });
+
+  test('a failed claim is asked again on the next visit', async ({ page }) => {
+    const { seen } = await installApi(page, { loggedIn: true, claimFails: true });
+    await page.goto('/account/tickets');
+    await expect.poll(() => seen.claims).toBe(1);
+    await page.reload();
+    await expect.poll(() => seen.claims).toBe(2);
+    await expect(page.getByTestId('found-guest-orders')).toHaveCount(0);
   });
 });
