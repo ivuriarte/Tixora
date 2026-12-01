@@ -38,6 +38,22 @@ Final run on this code:
 
 Not covered by automation: the event page panel itself (rendered on the server from the real API), real email delivery, and a real second device. `e2e/guest-order-recovery.spec.ts` is not in the CI workflow, so it only runs when someone runs it locally.
 
+## Post-release hand test on the live site
+
+Released to production by PR #107 (`0485af7`). The tests below ran **after** that release, so they are not a pre-release UAT sign-off, and they do not change any "Ian's decision" cell above. PR #107 states how pre-release UAT was handled.
+
+- **Result:** the repo owner reported "all passed" for tests A to C and their setup. Reported 2026-12-01; the date the tests ran was not stated.
+- **Evidence:** the owner's report. The agent did not watch the runs or inspect the test orders. On 2026-12-01 it checked that the public events API did not list the test event.
+
+| Test | What the guide asked the tester to check | Matching item in the list below |
+|---|---|---|
+| Setup | Create and publish a temporary paid event | 4 (create and publish) |
+| A | Guest order: total with service fee on the event page and payment page; reject for amount; read the rejection email on a second device; sign up with the order's email; re-upload; approve; QR ticket email; check-in | 1 (guest), 3, 5a, 5c |
+| B | Sign in before checkout; buy, confirm and not get sent back to the details form; approve; ticket email | 1 (already signed in, UAT-15) |
+| C | Organizer sends an ownership link; the buyer opens it on a second device and signs in; the same link cannot be used again | 5b |
+
+**Not covered:** referral code (item 2), details-first checkout (item 5d), payment proof after a hold expired, the audit log entry in item 3, and the public-listing check in item 4 (not a separate step in the guide). Production server logs were not read.
+
 ## UAT checks before `uat` to `main`
 
 1. Golden paths twice: guest, and already signed in before checkout (UAT-15).
