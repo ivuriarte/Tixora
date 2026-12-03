@@ -32,6 +32,12 @@ import { OptionalInclusionsService } from '../optional-inclusions/optional-inclu
 import { GuestHoldService } from './guest-hold.service';
 import { RegistrationHoldService } from './registration-hold.service';
 import { anonymousBuyerLabel } from './registration-labels';
+import {
+  DETAILS_MISSING_STATUS,
+  detailsMissingWhere,
+  isDetailsMissing,
+  isVerificationQueueStatus,
+} from './details-missing';
 import { ACTIVE_REGISTRATION_STATUSES, VALID_TICKET_STATUSES } from '../common/seats/seat-usage';
 import { admissionOrderFee } from '../common/pricing/admission-fee';
 import {
@@ -3054,11 +3060,20 @@ export class RegistrationsService {
     const safeLimit = Math.min(limit, 100);
     const skip = (safePage - 1) * safeLimit;
 
+    // An unknown status is the caller's mistake (400), never a Prisma validation error (500).
+    if (status && !isVerificationQueueStatus(status)) {
+      throw new BadRequestException('Unknown verification status');
+    }
     const where: Prisma.RegistrationWhereInput = {};
     if (eventId) where.eventId = eventId;
-    if (status) where.status = status as Prisma.RegistrationWhereInput['status'];
-    where.attendeesCompletedAt = { not: null };
-    where.attendees = { some: {} };
+    if (status === DETAILS_MISSING_STATUS) {
+      // Paid, attendee details never saved: listed so the organizer can send the buyer a link.
+      Object.assign(where, detailsMissingWhere());
+    } else {
+      if (status) where.status = status as Prisma.RegistrationWhereInput['status'];
+      where.attendeesCompletedAt = { not: null };
+      where.attendees = { some: {} };
+    }
 
     const term = q?.trim();
     if (term) {
@@ -3068,6 +3083,7 @@ export class RegistrationsService {
         { attendees: { some: { lastName: { contains: term, mode: 'insensitive' } } } },
         { attendees: { some: { email: { contains: term, mode: 'insensitive' } } } },
         { user: { email: { contains: term, mode: 'insensitive' } } },
+        { guestEmail: { contains: term, mode: 'insensitive' } },
         { referenceNumber: { contains: term, mode: 'insensitive' } },
       ];
       if (parts.length >= 2) {
@@ -3122,7 +3138,7 @@ export class RegistrationsService {
         include: {
           event: { select: { title: true, slug: true } },
           attendees: { where: { isLead: true }, take: 1 },
-          proofs: { select: { id: true, status: true }, orderBy: { createdAt: 'desc' }, take: 1 },
+          proofs: { select: { id: true, status: true, createdAt: true }, orderBy: { createdAt: 'desc' }, take: 1 },
           user: { select: { email: true, firstName: true, lastName: true } },
         },
       }),
@@ -3147,6 +3163,11 @@ export class RegistrationsService {
         leadEmail: r.attendees[0]?.email ?? r.user?.email ?? r.guestEmail ?? '',
         hasProof: r.proofs.length > 0,
         proofStatus: r.proofs[0]?.status ?? null,
+        detailsMissing: isDetailsMissing({
+          status: r.status,
+          attendeesCompletedAt: r.attendeesCompletedAt,
+          latestProofAt: r.proofs[0]?.createdAt ?? null,
+        }),
         createdAt: r.createdAt.toISOString(),
       })),
       meta: {
@@ -3159,10 +3180,17 @@ export class RegistrationsService {
   }
 
   async pendingCount(organizerUserId?: string) {
+    // Work waiting for the organizer: orders ready for review, plus paid orders whose attendee
+    // details are missing (they need the organizer to send the buyer a link; they never expire).
     const where: Prisma.RegistrationWhereInput = {
-      status: { in: ['pending_approval', 'proof_submitted'] },
-      attendeesCompletedAt: { not: null },
-      attendees: { some: {} },
+      OR: [
+        {
+          status: { in: ['pending_approval', 'proof_submitted'] },
+          attendeesCompletedAt: { not: null },
+          attendees: { some: {} },
+        },
+        detailsMissingWhere(),
+      ],
     };
     if (organizerUserId) {
       where.event = {

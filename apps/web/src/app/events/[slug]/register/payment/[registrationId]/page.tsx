@@ -18,6 +18,7 @@ import HoldBanner from '@/components/guest-hold/HoldBanner';
 import PayLaterCard from '@/components/guest-hold/PayLaterCard';
 import ReservationEndState, { type ReservationEndVariant } from '@/components/guest-hold/ReservationEndState';
 import SlowHandoff from '@/components/SlowHandoff';
+import StayInAppNote from '@/components/StayInAppNote';
 import { claimGuestOrder } from '@/lib/guestOrderClaim';
 
 /** Fields of the order this page reads beyond the shared Registration type. */
@@ -486,6 +487,8 @@ export default function PaymentStepPage() {
             · {ev.title}
           </p>
         </div>
+
+        <StayInAppNote />
 
         {latePayment && (
           <div className="mb-5 rounded-xl border border-amber-200 bg-amber-50 px-4 py-3 text-sm text-amber-900" role="status" data-testid="late-payment">
