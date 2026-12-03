@@ -173,4 +173,63 @@ test.describe('Admin/Super Admin live UAT lifecycle', () => {
     const gone = await request.get(`${API_URL}/api/v1/admin/events/${eventId}`, { headers });
     expect(gone.status()).toBe(404);
   });
+
+  // The "Paid, details missing" view, the nav badge and the Orders "Pending" list use new Prisma
+  // filters (docs/specs/in-app-lost-order.md, change 3). Unit tests mock Prisma; this runs them
+  // against the real isolated UAT database. Read-only.
+  test('@critical admin queue filters for paid orders with missing details run against the real database', async ({ request }) => {
+    test.setTimeout(150_000);
+    let login = await request.post(`${API_URL}/api/v1/auth/login`, {
+      data: { email: ADMIN_EMAIL, password: ADMIN_PASSWORD },
+    });
+    if (login.status() === 429) {
+      // Login allows 10 a minute and this suite logs in several times: wait out the window once.
+      await new Promise((resolve) => setTimeout(resolve, 61_000));
+      login = await request.post(`${API_URL}/api/v1/auth/login`, {
+        data: { email: ADMIN_EMAIL, password: ADMIN_PASSWORD },
+      });
+    }
+    expect(login.status()).toBe(200);
+    const headers = {
+      Authorization: `Bearer ${unwrap<{ accessToken: string }>(await login.json()).accessToken}`,
+    };
+    type QueuePage = { data: Array<{ status: string; detailsMissing?: boolean }>; meta: { total: number } };
+
+    const missing = await request.get(`${API_URL}/api/v1/admin/verifications?status=details_missing&limit=20`, { headers });
+    expect(missing.status()).toBe(200);
+    const missingBody = unwrap<QueuePage>(await missing.json());
+    expect(Array.isArray(missingBody.data)).toBe(true);
+    expect(typeof missingBody.meta.total).toBe('number');
+    for (const row of missingBody.data) {
+      expect(row.status).toBe('proof_submitted');
+      expect(row.detailsMissing).toBe(true);
+    }
+
+    const searched = await request.get(
+      `${API_URL}/api/v1/admin/verifications?status=details_missing&q=${encodeURIComponent('example.com')}&limit=5`,
+      { headers },
+    );
+    expect(searched.status()).toBe(200);
+
+    const ready = await request.get(`${API_URL}/api/v1/admin/verifications?status=pending_approval&limit=20`, { headers });
+    expect(ready.status()).toBe(200);
+    for (const row of unwrap<QueuePage>(await ready.json()).data) {
+      expect(row.detailsMissing).toBe(false);
+    }
+
+    const unknown = await request.get(`${API_URL}/api/v1/admin/verifications?status=not_a_status`, { headers });
+    expect(unknown.status()).toBe(400);
+
+    const count = await request.get(`${API_URL}/api/v1/admin/verifications/count`, { headers });
+    expect(count.status()).toBe(200);
+    expect(typeof unwrap<{ count: number }>(await count.json()).count).toBe('number');
+
+    const pending = await request.get(`${API_URL}/api/v1/admin/orders?status=pending&limit=20`, { headers });
+    expect(pending.status()).toBe(200);
+    const pendingRows = unwrap<{ data: Array<{ status: string; detailsMissing?: boolean }> }>(await pending.json()).data;
+    for (const row of pendingRows) {
+      expect(row.status).toBe('pending');
+      expect(typeof row.detailsMissing).toBe('boolean');
+    }
+  });
 });
