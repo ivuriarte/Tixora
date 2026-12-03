@@ -562,6 +562,10 @@ export class AdminController {
   @HttpCode(HttpStatus.OK)
   @Throttle({ default: { ttl: 60_000, limit: 10 } })
   @ApiOperation({ summary: "Email the buyer a one-time link that attaches this guest order to their account" })
+  @ApiResponse({
+    status: 409,
+    description: "code OWNERSHIP_LINK_ACCOUNT_HAS_ORDER: this email's account already has an active order for the event (nothing sent)",
+  })
   async sendOwnershipLink(
     @Param('id') id: string,
     @Body() dto: SendOwnershipLinkDto,

@@ -9,7 +9,17 @@ import { ScreenSkeleton } from '@/components/ScreenState';
 import SlowHandoff from '@/components/SlowHandoff';
 import { signOutEverywhere } from '@/lib/signOut';
 
-type ClaimState = 'loading' | 'signin' | 'claiming' | 'done' | 'invalid' | 'incomplete' | 'mismatch' | 'taken' | 'retry';
+type ClaimState =
+  | 'loading'
+  | 'signin'
+  | 'claiming'
+  | 'done'
+  | 'invalid'
+  | 'incomplete'
+  | 'mismatch'
+  | 'has-order'
+  | 'taken'
+  | 'retry';
 
 const STORAGE_KEY = 'axon_claim_fragment';
 const TOKEN_PATTERN = /^[A-Za-z0-9_-]{43}$/;
@@ -65,7 +75,11 @@ export default function ClaimOrderPage() {
     } catch (err) {
       const failure = readApiFailure(err);
       if (failure.code === 'OWNERSHIP_LINK_EMAIL_MISMATCH') setState('mismatch');
-      else if (failure.status === 404 || failure.status === 400) {
+      else if (failure.code === 'OWNERSHIP_LINK_ACCOUNT_HAS_ORDER') {
+        // This link can never work for this account while its other order is active.
+        forgetToken();
+        setState('has-order');
+      } else if (failure.status === 404 || failure.status === 400) {
         forgetToken();
         setState('invalid');
       } else if (failure.status === 409) {
@@ -171,6 +185,27 @@ export default function ClaimOrderPage() {
         Try again
       </button>,
       'claim-retry',
+    );
+  } else if (state === 'has-order') {
+    content = card(
+      'Your account already has an order for this event',
+      <>
+        {user?.email && (
+          <p>
+            You&apos;re signed in as <strong className="break-all">{user.email}</strong>.
+          </p>
+        )}
+        <p>Each account can hold one order per event, so this order can&apos;t be added to this account.</p>
+        <p>
+          <strong>Your payment is safe. Don&apos;t pay again.</strong> Ask the organizer to send the link to a different
+          email address you own, then sign in with that email.
+        </p>
+        <p>If you don&apos;t have another email address, message the organizer with your reference number.</p>
+      </>,
+      <button type="button" onClick={() => router.push('/account/tickets')} className={secondary}>
+        Go to my events
+      </button>,
+      'claim-has-order',
     );
   } else if (state === 'taken') {
     content = card(

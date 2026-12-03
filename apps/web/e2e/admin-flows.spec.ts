@@ -1232,6 +1232,36 @@ test.describe('Guest order recovery: organizer ownership link', () => {
     await page.getByRole('button', { name: 'Send link' }).click();
     await expect(card.getByRole('alert')).toContainText('Too many links were sent for this order today');
   });
+
+  // Dec 2026: two links went to an email whose account already had an order for the event, and
+  // neither could work. The server now refuses before sending, and the reason is shown as is.
+  test('an email whose account already has an order for the event is refused before any link is sent', async ({ adminPage: page }) => {
+    await page.route(`**/api/v1/admin/registrations/${REG_ID}`, (route) => fulfil(route, guestOrder(null)));
+    await page.route(`**/api/v1/admin/registrations/${REG_ID}/ownership-link`, (route) =>
+      fulfil(
+        route,
+        {
+          statusCode: 409,
+          code: 'OWNERSHIP_LINK_ACCOUNT_HAS_ORDER',
+          message:
+            "This email's account already has an order for this event, so the link would not work. Ask the buyer for a different email address they own.",
+        },
+        409,
+      ),
+    );
+    await page.unroute(`**/api/v1/admin/registrations/${REG_ID}`);
+    // An order with no email yet: the card explains the one-order-per-account rule up front.
+    await page.route(`**/api/v1/admin/registrations/${REG_ID}`, (route) => fulfil(route, { ...guestOrder(null), attendees: [] }));
+    await gotoAdmin(page, `/admin/registrations/${REG_ID}`);
+    const card = page.getByTestId('ownership-link-card');
+    await expect(card).toContainText('it must be a different email they own');
+    await card.getByLabel("Buyer's email").fill('pat@example.com');
+    await card.getByRole('button', { name: 'Send ownership link' }).click();
+    await page.getByRole('button', { name: 'Send link' }).click();
+    await expect(card.getByRole('alert')).toContainText('already has an order for this event');
+    await expect(card.getByRole('alert')).toContainText('different email address');
+    await expect(card.getByText(/^Link sent to/)).toHaveCount(0);
+  });
 });
 
 // Paid orders whose attendee details were never saved (Dec 2026: buyer paid inside the Facebook app,

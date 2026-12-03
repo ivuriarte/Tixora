@@ -34,6 +34,13 @@ export const OWNERSHIP_LINK_STATUSES = [
 export const OWNERSHIP_LINK_TTL_SECONDS = 72 * 3600;
 /** At most this many ownership links per order per day (abuse and mistake guard). */
 export const OWNERSHIP_LINKS_PER_ORDER_PER_DAY = 5;
+/**
+ * Error codes the web app turns into plain instructions. ACCOUNT_HAS_ORDER: the account with the
+ * link's email already has an active order for the event (one per account), so the buyer needs a
+ * link to a different email. ORDER_TAKEN: another account already owns the order.
+ */
+export const OWNERSHIP_LINK_ACCOUNT_HAS_ORDER = 'OWNERSHIP_LINK_ACCOUNT_HAS_ORDER';
+export const OWNERSHIP_LINK_ORDER_TAKEN = 'OWNERSHIP_LINK_ORDER_TAKEN';
 
 /**
  * Whether guests give their details BEFORE paying for this event.
