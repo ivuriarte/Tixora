@@ -777,6 +777,190 @@ test.describe('Critical checkout journeys', () => {
   });
 });
 
+// Dec 2026: buyers paid inside the Facebook/Messenger app, a full-screen popup sent them to Safari,
+// and Safari could not open the order (its key stays in the tab where checkout started).
+// Spec: docs/specs/in-app-lost-order.md (changes 1 and 2).
+const FACEBOOK_IN_APP_UA =
+  'Mozilla/5.0 (iPhone; CPU iPhone OS 18_7 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Mobile/22H20 [FBAN/FBIOS;FBAV/500.0.0.0;FBBV/1;FBDV/iPhone14,5;FBMD/iPhone;FBSN/iOS;FBSV/18.7;FBSS/3;FBCR/;FBID/phone;FBLC/en_US;FBOP/5]';
+
+async function recordFunnelBodies(page: Page) {
+  const bodies: Array<Record<string, unknown>> = [];
+  await page.route('**/api/v1/funnel/events', async (route) => {
+    try {
+      bodies.push(route.request().postDataJSON() as Record<string, unknown>);
+    } catch {
+      /* ignore unreadable analytics bodies */
+    }
+    await json(route, { accepted: true }, 201);
+  });
+  return bodies;
+}
+
+async function withOrganizer(page: Page) {
+  await page.route(`**/api/v1/events/${EVENT_SLUG}`, (route) =>
+    json(route, { ...event, organizerName: 'QA Organizer', organizerSlug: 'qa-organizer' }),
+  );
+}
+
+test.describe('In-app browser checkout stays in the app', () => {
+  test.use({ userAgent: FACEBOOK_IN_APP_UA });
+
+  test('@critical in-app buyer sees a small stay-here note, never the open-in-browser popup, and finishes', async ({
+    page,
+    diagnostics,
+  }) => {
+    const state = await installCheckoutApi(page);
+
+    await page.goto(`/events/${EVENT_SLUG}/register?tierId=${TIER_ID}&qty=1`);
+    await expect(page).toHaveURL(new RegExp(`/register/payment/${REGISTRATION_ID}$`));
+    await expect(page.getByRole('heading', { name: 'Complete Your Payment' })).toBeVisible();
+    await expect(page.getByTestId('stay-in-app-note')).toBeVisible();
+    await expect(page.getByText('Open in your browser first')).toHaveCount(0);
+
+    await choosePaymentProof(page);
+    await expect(page.getByRole('heading', { name: 'Payment proof received' })).toBeVisible();
+    await expect(page.getByTestId('stay-in-app-note')).toBeVisible();
+    await expect(page.getByText('Open in your browser first')).toHaveCount(0);
+    await page.getByRole('button', { name: /Continue as Guest/i }).click();
+
+    // Attendee-details step: the note is still there and nothing covers the form.
+    await expect(page.locator('#attendee-1-guest-email')).toBeVisible();
+    await expect(page.getByTestId('stay-in-app-note')).toBeVisible();
+    await expect(page.getByText('Open in your browser first')).toHaveCount(0);
+    await fillStandardGuestAttendee(page);
+    await page.getByRole('button', { name: 'Review Transaction Details' }).click();
+    await page.getByRole('button', { name: 'Confirm and Send My Code' }).click();
+    await expect(page.getByRole('heading', { name: 'Confirm your email' })).toBeVisible();
+    expect(state.confirmationCodeRequests).toBe(1);
+    await page.getByLabel('Six-digit confirmation code').fill('123456');
+
+    await expect(page).toHaveURL(/register\/complete\?/);
+    await expect(page.getByRole('heading', { name: 'Transaction submitted' })).toBeVisible();
+    expect(state.guestHeaders).not.toContain('');
+    expectNoBrowserFailures(diagnostics);
+  });
+});
+
+test.describe('A paid order opened in another browser says so instead of showing a new form', () => {
+  test('@critical guest order without its key shows "in another app", no attendee form and no code request', async ({
+    page,
+    diagnostics,
+  }) => {
+    const state = await installCheckoutApi(page, { quantity: 2, beginWithProofSubmitted: true });
+    await withOrganizer(page);
+    const funnel = await recordFunnelBodies(page);
+
+    // No sessionStorage key: this is the browser the buyer switched to after paying.
+    await page.goto(
+      `/events/${EVENT_SLUG}/register?registrationId=${REGISTRATION_ID}&tierId=${TIER_ID}&qty=2&guest=1`,
+    );
+
+    await expect(page.getByTestId('order-not-open-here')).toBeVisible();
+    await expect(page.getByRole('heading', { name: 'Your order is in another app' })).toBeVisible();
+    await expect(page.getByText("Already paid? Don't pay again.")).toBeVisible();
+    await expect(page.getByTestId('order-not-open-contact')).toHaveAttribute(
+      'href',
+      '/organizers/qa-organizer#official-links',
+    );
+    await expect(page.getByTestId('order-not-open-contact')).toHaveText('Contact QA Organizer');
+    await expect(page.getByTestId('order-not-open-back')).toHaveAttribute('href', `/events/${EVENT_SLUG}`);
+
+    await expect(page.getByRole('heading', { name: 'Choose how to continue' })).toHaveCount(0);
+    await expect(page.locator('#attendee-1-guest-email')).toHaveCount(0);
+    await expect(page.getByRole('button', { name: /Continue as guest/i })).toHaveCount(0);
+    await expect(page.getByTestId('stay-in-app-note')).toHaveCount(0);
+    await expect(page.getByText('₱')).toHaveCount(0);
+    await expect(page.getByRole('navigation', { name: 'Checkout progress' })).toHaveCount(0);
+    expect(state.confirmationCodeRequests).toBe(0);
+    expect(state.codeRequestAttempts).toBe(0);
+
+    await expect
+      .poll(() => funnel.filter((b) => (b.metadata as Record<string, unknown>)?.reason === 'key_missing').length)
+      .toBe(1);
+    const tracked = funnel.find((b) => (b.metadata as Record<string, unknown>)?.reason === 'key_missing');
+    expect(tracked).toMatchObject({
+      step: 'details_step_unavailable',
+      status: 'blocked',
+      metadata: { where: 'register', reason: 'key_missing', guestLink: true },
+    });
+    // Still once after the page settles.
+    await page.waitForTimeout(500);
+    expect(funnel.filter((b) => (b.metadata as Record<string, unknown>)?.reason === 'key_missing')).toHaveLength(1);
+    expectNoBrowserFailures(diagnostics);
+  });
+
+  test('@critical guest order without its key and no organizer page points the buyer to where they found the event', async ({
+    page,
+    diagnostics,
+  }) => {
+    await installCheckoutApi(page, { beginWithProofSubmitted: true });
+
+    await page.goto(
+      `/events/${EVENT_SLUG}/register?registrationId=${REGISTRATION_ID}&tierId=${TIER_ID}&qty=1&guest=1`,
+    );
+
+    await expect(page.getByTestId('order-not-open-here')).toBeVisible();
+    await expect(page.getByText(/Use the page or post where you first found this event/)).toBeVisible();
+    await expect(page.getByTestId('order-not-open-contact')).toHaveCount(0);
+    await expect(page.getByTestId('order-not-open-back')).toBeVisible();
+    expectNoBrowserFailures(diagnostics);
+  });
+
+  test('@critical guest order for a tier that is hidden by now still says "in another app" (no silent redirect, no price)', async ({
+    page,
+    diagnostics,
+  }) => {
+    await installCheckoutApi(page, { quantity: 2, beginWithProofSubmitted: true });
+    // The organizer hid the buyer's tier after they paid: the public event lists no tiers.
+    await page.route(`**/api/v1/events/${EVENT_SLUG}`, (route) => json(route, { ...event, tiers: [] }));
+
+    await page.goto(
+      `/events/${EVENT_SLUG}/register?registrationId=${REGISTRATION_ID}&tierId=${TIER_ID}&qty=2&guest=1`,
+    );
+
+    await expect(page.getByTestId('order-not-open-here')).toBeVisible();
+    await expect(page).toHaveURL(/\/register\?registrationId=/);
+    await expect(page.getByText("Already paid? Don't pay again.")).toBeVisible();
+    // Nothing about the order is known here, so no tier, price or checkout steps are shown.
+    await expect(page.getByText('₱')).toHaveCount(0);
+    await expect(page.getByRole('navigation', { name: 'Checkout progress' })).toHaveCount(0);
+    expectNoBrowserFailures(diagnostics);
+  });
+
+  test('@critical account order opened signed out asks the buyer to sign in and come back', async ({
+    page,
+    diagnostics,
+  }) => {
+    const state = await installCheckoutApi(page, { beginWithProofSubmitted: true });
+
+    await page.goto(`/events/${EVENT_SLUG}/register?registrationId=${REGISTRATION_ID}&tierId=${TIER_ID}&qty=1`);
+
+    await expect(page.getByTestId('order-sign-in-needed')).toBeVisible();
+    await expect(page.getByRole('heading', { name: 'Sign in to continue' })).toBeVisible();
+    await expect(page.getByText("Already paid? Don't pay again.")).toBeVisible();
+    await expect(page.locator('#attendee-1-guest-email')).toHaveCount(0);
+    expect(state.confirmationCodeRequests).toBe(0);
+
+    await page.getByTestId('order-sign-in').click();
+    await expect(page).toHaveURL(/\/auth\/access\?redirect=/);
+    const redirect = new URL(page.url()).searchParams.get('redirect') ?? '';
+    expect(redirect).toContain(`/events/${EVENT_SLUG}/register`);
+    expect(redirect).toContain(`registrationId=${REGISTRATION_ID}`);
+    expectNoBrowserFailures(diagnostics);
+  });
+
+  test('@critical the same order with its key still opens normally (no "another app" screen)', async ({
+    page,
+    diagnostics,
+  }) => {
+    await openSubmittedGuestCheckout(page);
+    await expect(page.getByTestId('order-not-open-here')).toHaveCount(0);
+    await expect(page.getByTestId('order-sign-in-needed')).toHaveCount(0);
+    await expect(page.getByRole('button', { name: /Continue as Guest/i })).toBeVisible();
+    expectNoBrowserFailures(diagnostics);
+  });
+});
+
 async function fillAccountLead(page: Page) {
   const accountInputs = page.locator('form').locator('input');
   await accountInputs.nth(0).fill('account@example.com');

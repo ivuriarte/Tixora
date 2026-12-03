@@ -27,6 +27,7 @@ import { JwtPayload } from '@axon-tickets/types';
 import { CreateReferralCodeDto, UpdateReferralCodeDto } from './dto/referral-code.dto';
 import { OrganizationRole, organizationCapabilities, organizationRoleCan } from '../common/access/organization-capabilities';
 import { anonymousBuyerLabel } from '../registrations/registration-labels';
+import { isDetailsMissing } from '../registrations/details-missing';
 
 type SelectedSubEventSnapshot = {
   id?: unknown;
@@ -677,7 +678,8 @@ export class AdminService {
     // Registration statuses that map to the UI status values
     const regStatusMap: Record<string, string[]> = {
       paid: ['verified'],
-      pending: ['pending_payment', 'pending_approval'],
+      // proof_submitted = paid, waiting (including paid orders whose attendee details are missing).
+      pending: ['pending_payment', 'proof_submitted', 'pending_approval'],
       failed: ['rejected'],
       cancelled: ['cancelled'],
     };
@@ -730,6 +732,7 @@ export class AdminService {
               { attendees: { some: { lastName: { contains: term, mode: 'insensitive' } } } },
               { attendees: { some: { email: { contains: term, mode: 'insensitive' } } } },
               { user: { email: { contains: term, mode: 'insensitive' } } },
+              { guestEmail: { contains: term, mode: 'insensitive' } },
               { referenceNumber: { contains: term, mode: 'insensitive' } },
             ],
           }
@@ -747,6 +750,7 @@ export class AdminService {
         user: { select: { email: true, firstName: true, lastName: true } },
         event: { select: { title: true, slug: true } },
         attendees: { where: { isLead: true }, take: 1, select: { firstName: true, lastName: true, email: true } },
+        proofs: { select: { createdAt: true }, orderBy: { createdAt: 'desc' }, take: 1 },
       },
     });
     type RegRow = Awaited<typeof regQuery>[number];
@@ -775,6 +779,8 @@ export class AdminService {
       status: string;
       total: number;
       paymentMethod: string | null;
+      /** Paid (proof uploaded) but attendee details never saved; always false for online orders. */
+      detailsMissing: boolean;
       createdAt: Date;
     };
 
@@ -789,6 +795,7 @@ export class AdminService {
       status: o.status,
       total: Number(o.total),
       paymentMethod: o.paymentMethod,
+      detailsMissing: false,
       createdAt: o.createdAt,
     }));
 
@@ -796,7 +803,7 @@ export class AdminService {
       id: r.id,
       source: 'registration',
       reference: r.referenceNumber,
-      userEmail: r.attendees[0]?.email ?? r.user?.email ?? '',
+      userEmail: r.attendees[0]?.email ?? r.user?.email ?? r.guestEmail ?? '',
       userName: r.attendees[0]
         ? `${r.attendees[0].firstName} ${r.attendees[0].lastName}`
         : r.user
@@ -806,11 +813,16 @@ export class AdminService {
       eventSlug: r.event.slug,
       // Normalise to a UI-friendly status so the frontend badge logic is consistent.
       status: r.status === 'verified' ? 'paid'
-            : ['pending_payment', 'pending_approval'].includes(r.status) ? 'pending'
+            : ['pending_payment', 'proof_submitted', 'pending_approval'].includes(r.status) ? 'pending'
             : r.status === 'rejected' ? 'failed'
             : r.status,
       total: Number(r.total),
       paymentMethod: r.paymentMethod,
+      detailsMissing: isDetailsMissing({
+        status: r.status,
+        attendeesCompletedAt: r.attendeesCompletedAt,
+        latestProofAt: r.proofs[0]?.createdAt ?? null,
+      }),
       createdAt: r.createdAt,
     }));
 

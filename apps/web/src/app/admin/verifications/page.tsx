@@ -1,7 +1,8 @@
 'use client';
 
-import { useEffect, useState, useCallback, useMemo } from 'react';
+import { useEffect, useState, useCallback, useMemo, useRef } from 'react';
 import dynamic from 'next/dynamic';
+import Link from 'next/link';
 import toast from 'react-hot-toast';
 import api from '@/lib/api';
 import { useDebounce } from '@/lib/useDebounce';
@@ -27,6 +28,8 @@ interface VerificationRow {
   leadEmail: string;
   hasProof: boolean;
   proofStatus: string | null;
+  /** Paid (proof uploaded) but attendee details never saved: not approvable; open the order instead. */
+  detailsMissing?: boolean;
   createdAt: string;
 }
 
@@ -61,10 +64,18 @@ function unwrap<T>(res: { data: T | { data: T } }): T {
 const STATUSES = [
   { value: 'pending_approval', label: 'Awaiting review' },
   { value: 'proof_submitted',  label: 'Proof submitted' },
+  { value: 'details_missing',  label: 'Paid, details missing' },
   { value: 'pending_payment',  label: 'Pending payment' },
   { value: 'verified',         label: 'Verified' },
   { value: 'rejected',         label: 'Rejected' },
 ];
+
+const DETAILS_MISSING = 'details_missing';
+
+/** Rows that can be approved or bulk-rejected (an order with no attendee details cannot be approved). */
+function isReviewable(r: VerificationRow): boolean {
+  return !r.detailsMissing && (r.status === 'proof_submitted' || r.status === 'pending_approval');
+}
 
 export default function VerificationsQueuePage() {
   const [rows, setRows] = useState<VerificationRow[]>([]);
@@ -84,6 +95,9 @@ export default function VerificationsQueuePage() {
   const [loading, setLoading] = useState(true);
   const [selected, setSelected] = useState<Set<string>>(new Set());
   const [bulkBusy, setBulkBusy] = useState(false);
+  // How many paid orders for the selected event are missing attendee details (null = unknown/hidden).
+  const [detailsMissingCount, setDetailsMissingCount] = useState<number | null>(null);
+  const statusSelectRef = useRef<HTMLSelectElement>(null);
 
   // Drawer state
   const [drawerOpen, setDrawerOpen] = useState(false);
@@ -157,6 +171,31 @@ export default function VerificationsQueuePage() {
     void fetchEvents();
   }, [fetchEvents]);
 
+  // Paid orders with missing attendee details never reach "Awaiting review" and never expire, so the
+  // queue says how many there are while another status is shown. Quietly hidden if the count fails.
+  useEffect(() => {
+    setDetailsMissingCount(null);
+    if (!eventId || status === DETAILS_MISSING) return;
+    if (dateFrom && dateTo && dateFrom > dateTo) return;
+    let cancelled = false;
+    // Same filters as the list, so the number matches what "Show orders missing details" lists.
+    const params = new URLSearchParams({ eventId, status: DETAILS_MISSING, page: '1', limit: '1' });
+    if (dateFrom) params.set('dateFrom', dateFrom);
+    if (dateTo) params.set('dateTo', dateTo);
+    if (debouncedQ) params.set('q', debouncedQ);
+    api
+      .get(`/admin/verifications?${params.toString()}`)
+      .then((res) => {
+        if (!cancelled) setDetailsMissingCount(unwrap<ListResponse>(res).meta.total);
+      })
+      .catch(() => {
+        if (!cancelled) setDetailsMissingCount(null);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [eventId, status, dateFrom, dateTo, debouncedQ]);
+
   useEffect(() => {
     void fetchRows();
   }, [fetchRows]);
@@ -178,7 +217,7 @@ export default function VerificationsQueuePage() {
   };
 
   const toggleAll = () => {
-    const eligible = rows.filter((r) => r.status === 'proof_submitted' || r.status === 'pending_approval').map((r) => r.id);
+    const eligible = rows.filter(isReviewable).map((r) => r.id);
     if (eligible.every((id) => selected.has(id))) {
       setSelected(new Set());
     } else {
@@ -186,11 +225,11 @@ export default function VerificationsQueuePage() {
     }
   };
 
-  const eligibleCount = rows.filter((r) => r.status === 'proof_submitted' || r.status === 'pending_approval').length;
-  const selectedEligible = rows.filter((r) => (r.status === 'proof_submitted' || r.status === 'pending_approval') && selected.has(r.id)).length;
+  const eligibleCount = rows.filter(isReviewable).length;
+  const selectedEligible = rows.filter((r) => isReviewable(r) && selected.has(r.id)).length;
 
-  // Drawer navigation across eligible rows
-  const navIds = rows.map((r) => r.id);
+  // Drawer navigation across rows that open in the drawer (details-missing rows open the order page).
+  const navIds = rows.filter((r) => !r.detailsMissing).map((r) => r.id);
   const drawerIndex = drawerId ? navIds.indexOf(drawerId) : -1;
   const hasPrev = drawerIndex > 0;
   const hasNext = drawerIndex >= 0 && drawerIndex < navIds.length - 1;
@@ -286,6 +325,7 @@ export default function VerificationsQueuePage() {
             <label htmlFor="queue-status" className="block text-xs font-medium text-gray-600 mb-1">Status</label>
             <select
               id="queue-status"
+              ref={statusSelectRef}
               value={status}
               onChange={(e) => {
                 setStatus(e.target.value);
@@ -376,6 +416,37 @@ export default function VerificationsQueuePage() {
           <p className="text-xs text-red-600 -mt-3 ml-1">{dateError}</p>
         )}
 
+        {eventId && status !== DETAILS_MISSING && detailsMissingCount !== null && detailsMissingCount > 0 && (
+          <div
+            role="status"
+            data-testid="details-missing-notice"
+            className="flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-amber-200 bg-amber-50 px-4 py-3 text-sm text-amber-900"
+          >
+            <p>
+              <span className="font-semibold">
+                {detailsMissingCount === 1
+                  ? '1 paid order is missing attendee details.'
+                  : `${detailsMissingCount} paid orders are missing attendee details.`}
+              </span>{' '}
+              {detailsMissingCount === 1
+                ? 'The buyer paid but did not finish. Open the order to send the buyer a link.'
+                : 'The buyers paid but did not finish. Open each order to send the buyer a link.'}
+            </p>
+            <button
+              type="button"
+              onClick={() => {
+                setStatus(DETAILS_MISSING);
+                setPage(1);
+                // The notice (and this button) goes away once the filter is applied: keep focus nearby.
+                statusSelectRef.current?.focus();
+              }}
+              className="inline-flex min-h-[44px] items-center rounded-lg border border-amber-300 bg-white px-4 text-sm font-semibold text-amber-900 hover:bg-amber-100"
+            >
+              Show orders missing details
+            </button>
+          </div>
+        )}
+
         {/* Table */}
         <div className="bg-white border border-gray-200 rounded-2xl overflow-x-auto">
           {!eventId ? (
@@ -386,11 +457,13 @@ export default function VerificationsQueuePage() {
             <ScreenSkeleton rows={6} compact />
           ) : rows.length === 0 ? (
             <EmptyState
-              title="No matching transactions"
+              title={status === DETAILS_MISSING ? 'No paid orders are missing details for this event.' : 'No matching transactions'}
               message={
                 dateFrom || dateTo
                   ? 'Nothing matches these dates. Use "Clear dates" to see every transaction for this event, or adjust the status.'
-                  : 'Adjust the event or status to see other transactions.'
+                  : status === DETAILS_MISSING
+                    ? 'Every paid order for this event has its attendee details.'
+                    : 'Adjust the event or status to see other transactions.'
               }
             />
           ) : (
@@ -419,7 +492,7 @@ export default function VerificationsQueuePage() {
               </thead>
               <tbody className="divide-y divide-gray-100">
                 {rows.map((r) => {
-                  const eligible = r.status === 'proof_submitted' || r.status === 'pending_approval';
+                  const eligible = isReviewable(r);
                   return (
                     <tr key={r.id} className="hover:bg-gray-50">
                       <td className="px-4 py-3">
@@ -436,7 +509,7 @@ export default function VerificationsQueuePage() {
                       <td className="px-4 py-3">{r.eventTitle}</td>
                       <td className="px-4 py-3">
                         <div className="font-medium">{r.leadName}</div>
-                        <div className="text-xs text-gray-500">{r.leadEmail}</div>
+                        <div className="text-xs text-gray-500">{r.leadEmail || '—'}</div>
                       </td>
                       <td className="px-4 py-3 text-xs text-gray-600">
                         {r.tierName ?? '—'} × {r.attendeeCount}
@@ -445,7 +518,15 @@ export default function VerificationsQueuePage() {
                         {formatPHP(Number(r.total))}
                       </td>
                       <td className="px-4 py-3">
-                        {(() => {
+                        {r.detailsMissing ? (
+                          <span
+                            data-testid="details-missing-chip"
+                            className="inline-flex items-center gap-1.5 text-xs font-medium px-2.5 py-1 rounded-full whitespace-nowrap bg-amber-50 text-amber-800 ring-1 ring-inset ring-amber-600/30"
+                          >
+                            <span className="w-1.5 h-1.5 rounded-full shrink-0 bg-amber-500" />
+                            Details missing
+                          </span>
+                        ) : (() => {
                           const cfg = STATUS_CONFIG[r.status] ?? { label: r.status, dot: 'bg-gray-400', chip: 'bg-gray-100 text-gray-600 ring-1 ring-inset ring-gray-500/20' };
                           return (
                             <span className={`inline-flex items-center gap-1.5 text-xs font-medium px-2.5 py-1 rounded-full whitespace-nowrap ${cfg.chip}`}>
@@ -459,13 +540,23 @@ export default function VerificationsQueuePage() {
                         {formatManila(new Date(r.createdAt))}
                       </td>
                       <td className="px-4 py-3 text-right">
-                        <button
-                          type="button"
-                          onClick={() => openDrawer(r.id)}
-                          className="text-xs text-primary hover:underline font-semibold"
-                        >
-                          {eligible ? 'Review →' : 'View →'}
-                        </button>
+                        {r.detailsMissing ? (
+                          <Link
+                            href={`/admin/registrations/${r.id}`}
+                            data-testid="details-missing-open"
+                            className="inline-flex min-h-[44px] items-center whitespace-nowrap text-xs text-primary hover:underline font-semibold"
+                          >
+                            Open order →
+                          </Link>
+                        ) : (
+                          <button
+                            type="button"
+                            onClick={() => openDrawer(r.id)}
+                            className="text-xs text-primary hover:underline font-semibold"
+                          >
+                            {eligible ? 'Review →' : 'View →'}
+                          </button>
+                        )}
                       </td>
                     </tr>
                   );

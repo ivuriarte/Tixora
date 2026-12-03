@@ -20,7 +20,7 @@ import {
 } from '@nestjs/common';
 import { Throttle } from '@nestjs/throttler';
 import type { Request, Response } from 'express';
-import { ApiTags, ApiOperation, ApiBearerAuth, ApiResponse } from '@nestjs/swagger';
+import { ApiTags, ApiOperation, ApiBearerAuth, ApiResponse, ApiQuery } from '@nestjs/swagger';
 import { JwtAuthGuard } from '../common/guards/jwt-auth.guard';
 import { AdminGuard } from '../common/guards/admin.guard';
 import { CurrentUser } from '../common/decorators/current-user.decorator';
@@ -34,6 +34,13 @@ import { CreateReferralCodeDto, SetReferralCodeStatusDto, UpdateReferralCodeDto 
 import { SendOwnershipLinkDto } from '../registrations/dto/guest-order-recovery.dto';
 import { ExecutiveAnalyticsService } from './executive-analytics.service';
 import { EventAccessService } from '../common/services/event-access.service';
+import { VERIFICATION_QUEUE_STATUSES } from '../registrations/details-missing';
+
+/** A query-string page/limit that is missing, not a number or below 1 falls back to the default. */
+function positiveIntOr(raw: string | undefined, fallback: number): number {
+  const n = raw ? parseInt(raw, 10) : NaN;
+  return Number.isFinite(n) && n >= 1 ? n : fallback;
+}
 
 @ApiTags('admin')
 @Controller('admin')
@@ -569,6 +576,13 @@ export class AdminController {
 
   @Get('verifications')
   @ApiOperation({ summary: 'List registrations pending verification (cross-event)' })
+  @ApiQuery({
+    name: 'status',
+    required: false,
+    enum: VERIFICATION_QUEUE_STATUSES,
+    description:
+      "Defaults to pending_approval. 'details_missing' lists paid orders (proof uploaded) whose attendee details were never saved. Unknown values return 400.",
+  })
   async listVerifications(
     @CurrentUser() user: JwtPayload,
     @Query('eventId') eventId?: string,
@@ -586,8 +600,8 @@ export class AdminController {
     return this.registrationsService.listPendingVerifications(
       eventId,
       status ?? 'pending_approval',
-      page ? parseInt(page, 10) : 1,
-      limit ? Math.min(parseInt(limit, 10), 100) : 50,
+      positiveIntOr(page, 1),
+      Math.min(positiveIntOr(limit, 50), 100),
       dateFrom,
       dateTo,
       q,

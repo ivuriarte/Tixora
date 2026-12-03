@@ -11,7 +11,8 @@ import { ErrorState, ScreenSkeleton } from '@/components/ScreenState';
 import { forgetHold, readApiFailure, readRememberedHold, rememberHold } from '@/lib/guestHold';
 import RegistrationForm from '@/components/RegistrationForm';
 import CheckoutStepper from '@/components/CheckoutStepper';
-import InAppBrowserBanner from '@/components/InAppBrowserBanner';
+import StayInAppNote from '@/components/StayInAppNote';
+import OrderNotOpenHere from '@/components/guest-hold/OrderNotOpenHere';
 import { trackPixelCustomEvent } from '@/lib/metaPixel';
 import { trackInternalFunnelEvent, getOrCreateFunnelSessionId } from '@/lib/funnel';
 import { DEFAULT_OTP_WAIT_SECONDS, canResumeCode, readOtpCooldown } from '@/lib/otpCooldown';
@@ -1179,6 +1180,36 @@ export default function RegisterPage() {
           ? 'tier_missing'
           : null;
 
+  // An order named in the address that this tab cannot open: no private key here and not signed in
+  // (for example it was paid inside the Facebook app and then opened in Safari). Decided from those
+  // facts alone, before any form renders, so a buyer is never offered a new-order form for an order
+  // that already exists. Spec: docs/specs/in-app-lost-order.md (change 2).
+  // The details-first pilot keeps its own "isn't open in this browser" screen (awaitingGuestOrder).
+  const detailsFirstGuestLink = Boolean(
+    event && !event.isFree && event.guestDetailsFirst && searchParams.guest === '1',
+  );
+  const orderNotOpenHere = Boolean(
+    existingRegistrationId &&
+      readOrderId === existingRegistrationId &&
+      !pageLoading &&
+      !isHydrating &&
+      !loadFailed &&
+      !isAuthenticated &&
+      !guestAccessToken &&
+      !detailsFirstGuestLink,
+  );
+  const keyMissingTrackedRef = useRef(false);
+  useEffect(() => {
+    if (!orderNotOpenHere || keyMissingTrackedRef.current) return;
+    keyMissingTrackedRef.current = true;
+    void trackInternalFunnelEvent({
+      step: 'details_step_unavailable',
+      status: 'blocked',
+      eventId: event?.id,
+      metadata: { where: 'register', reason: 'key_missing', guestLink: searchParams.guest === '1' },
+    });
+  }, [orderNotOpenHere, event, searchParams.guest]);
+
   useEffect(() => {
     if (!unavailableReason || unavailableTrackedRef.current) return;
     unavailableTrackedRef.current = true;
@@ -1410,6 +1441,30 @@ export default function RegisterPage() {
     );
   }
 
+  // Before the tier lookup: the order could not be read here, so the address's tier may be hidden by
+  // now and nothing about the order (tier, price) is known. Show only the event and the way back.
+  if (orderNotOpenHere) {
+    return (
+      <main className="min-h-screen bg-gray-50 py-10">
+        <div className="max-w-2xl mx-auto px-4 sm:px-6">
+          <div className="mb-6">
+            <h1 className="axon-display text-4xl">{event.title}</h1>
+            <p className="text-sm text-gray-500 mt-1">{event.venue}</p>
+          </div>
+          <OrderNotOpenHere
+            kind={searchParams.guest === '1' ? 'guest' : 'account'}
+            slug={event.slug}
+            organizer={
+              event.organizerSlug && event.organizerName
+                ? { name: event.organizerName, slug: event.organizerSlug }
+                : null
+            }
+          />
+        </div>
+      </main>
+    );
+  }
+
   const tier = resolveTier(event, tierLookupId, searchParams.tierId, orderTier, qty);
   const subEvents: AgendaSubEvent[] = Array.isArray(event.agenda)
     ? event.agenda
@@ -1514,7 +1569,6 @@ export default function RegisterPage() {
 
   return (
     <main className="min-h-screen bg-gray-50 py-10">
-      <InAppBrowserBanner />
 
       <div className="max-w-2xl mx-auto px-4 sm:px-6">
         <CheckoutStepper
@@ -1548,6 +1602,8 @@ export default function RegisterPage() {
           <h1 className="axon-display mt-3 text-4xl">{event.title}</h1>
           <p className="text-sm text-gray-500 mt-1">{event.venue}</p>
         </div>
+
+        {existingRegistrationId && <StayInAppNote />}
 
         {/* Order summary strip */}
         <div className="mb-5 flex items-center justify-between rounded-lg border border-[#e4dcf4] bg-white p-4">

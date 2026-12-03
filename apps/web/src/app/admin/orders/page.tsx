@@ -18,6 +18,8 @@ interface Transaction {
   status: string;
   total: number;
   paymentMethod: string | null;
+  /** Paid (proof uploaded) but attendee details never saved. */
+  detailsMissing?: boolean;
   createdAt: string;
 }
 
@@ -238,7 +240,7 @@ export default function AdminOrdersPage() {
                       </td>
                       <td className="px-4 py-3">
                         <p className="font-medium text-gray-800">{tx.userName}</p>
-                        <p className="text-xs text-gray-400">{tx.userEmail}</p>
+                        <p className="text-xs text-gray-400">{tx.userEmail || '—'}</p>
                       </td>
                       <td className="px-4 py-3 text-gray-700">{tx.eventTitle}</td>
                       <td className="px-4 py-3">
@@ -250,6 +252,11 @@ export default function AdminOrdersPage() {
                         <span className={`text-xs font-semibold px-2.5 py-1 rounded-full ${STATUS_COLORS[tx.status] ?? 'bg-gray-100 text-gray-500'}`}>
                           {tx.status}
                         </span>
+                        {tx.detailsMissing && (
+                          <span data-testid="orders-details-missing" className="mt-1 block text-xs font-medium text-amber-800">
+                            Details missing
+                          </span>
+                        )}
                       </td>
                       <td className="px-4 py-3 font-medium text-gray-800">
                         {formatPHP(tx.total)}
