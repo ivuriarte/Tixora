@@ -1086,8 +1086,10 @@ test.describe('Admin verification queue: no hidden date filter by default', () =
     await page.locator('#queue-event').selectOption('event-queue');
 
     await expect(page.getByText('AXN-2026-QUEUE1')).toBeVisible();
-    expect(requests.length).toBeGreaterThan(0);
-    const first = requests[0];
+    // The page also asks how many paid orders are missing details; check the list request itself.
+    const listRequests = requests.filter((u) => u.searchParams.get('status') !== 'details_missing');
+    expect(listRequests.length).toBeGreaterThan(0);
+    const first = listRequests[0];
     expect(first.searchParams.get('status')).toBe('pending_approval');
     expect(first.searchParams.get('dateFrom')).toBeNull();
     expect(first.searchParams.get('dateTo')).toBeNull();
@@ -1229,5 +1231,141 @@ test.describe('Guest order recovery: organizer ownership link', () => {
     await card.getByRole('button', { name: 'Send ownership link' }).click();
     await page.getByRole('button', { name: 'Send link' }).click();
     await expect(card.getByRole('alert')).toContainText('Too many links were sent for this order today');
+  });
+});
+
+// Paid orders whose attendee details were never saved (Dec 2026: buyer paid inside the Facebook app,
+// then could not open the order in Safari). Spec: docs/specs/in-app-lost-order.md (change 3).
+test.describe('Admin queue: paid orders with missing details', () => {
+  test.skip(!IS_ADMIN_MOCKED, 'Uses deterministic mocked queue rows.');
+
+  const missingRow = {
+    id: 'reg-missing-1',
+    referenceNumber: 'AXN-2026-MISS1',
+    status: 'proof_submitted',
+    tierName: 'VIP',
+    attendeeCount: 2,
+    total: 2050,
+    currency: 'PHP',
+    eventTitle: 'QA Event',
+    eventSlug: 'qa-event',
+    leadName: 'Guest buyer',
+    leadEmail: '',
+    hasProof: true,
+    proofStatus: 'pending',
+    detailsMissing: true,
+    createdAt: '2026-12-01T01:03:00.000Z',
+  };
+
+  async function mockQueue(page: Page, missingCount: number) {
+    const requests: string[] = [];
+    await page.route('**/api/v1/admin/**', async (route) => {
+      const url = new URL(route.request().url());
+      if (route.request().method() === 'GET' && url.pathname.endsWith('/admin/events')) {
+        return route.fulfill({
+          status: 200,
+          contentType: 'application/json',
+          body: JSON.stringify({ success: true, data: [{ id: 'event-dm', title: 'QA Event' }] }),
+        });
+      }
+      if (route.request().method() === 'GET' && url.pathname.endsWith('/admin/verifications')) {
+        requests.push(url.search);
+        const status = url.searchParams.get('status');
+        const rows =
+          status === 'details_missing'
+            ? Array.from({ length: missingCount }, (_, i) => ({ ...missingRow, id: `reg-missing-${i + 1}` }))
+            : [];
+        const total = rows.length;
+        return route.fulfill({
+          status: 200,
+          contentType: 'application/json',
+          body: JSON.stringify({
+            success: true,
+            data: { data: rows, meta: { total, page: 1, limit: 50, totalPages: total ? 1 : 0 } },
+          }),
+        });
+      }
+      return route.fallback();
+    });
+    return requests;
+  }
+
+  test('the queue says how many paid orders are missing details and lists them with Open order', async ({ adminPage: page }) => {
+    const requests = await mockQueue(page, 2);
+    await gotoAdmin(page, '/admin/verifications');
+    await page.locator('#queue-event').selectOption('event-dm');
+
+    const notice = page.getByTestId('details-missing-notice');
+    await expect(notice).toBeVisible();
+    await expect(notice).toHaveAttribute('role', 'status');
+    await expect(notice).toContainText('2 paid orders are missing attendee details.');
+    expect(requests.some((q) => q.includes('status=details_missing') && q.includes('limit=1'))).toBe(true);
+
+    await notice.getByRole('button', { name: 'Show orders missing details' }).click();
+    await expect(page.locator('#queue-status')).toHaveValue('details_missing');
+    await expect(notice).toHaveCount(0);
+    // Focus stays on the filter that changed instead of falling back to the page.
+    await expect(page.locator('#queue-status')).toBeFocused();
+
+    const rows = page.locator('tbody tr');
+    await expect(rows).toHaveCount(2);
+    await expect(rows.first().getByTestId('details-missing-chip')).toHaveText('Details missing');
+    await expect(rows.first().locator('input[type="checkbox"]')).toHaveCount(0);
+    await expect(rows.first()).toContainText('—');
+    const open = rows.first().getByTestId('details-missing-open');
+    await expect(open).toHaveText('Open order →');
+    await expect(open).toHaveAttribute('href', '/admin/registrations/reg-missing-1');
+    const box = await open.boundingBox();
+    expect(box?.height ?? 0).toBeGreaterThanOrEqual(44);
+    await expect(page.getByRole('button', { name: /Bulk reject \(0\)/ })).toBeDisabled();
+  });
+
+  test('one missing order reads in the singular, and none hides the notice', async ({ adminPage: page }) => {
+    await mockQueue(page, 1);
+    await gotoAdmin(page, '/admin/verifications');
+    await page.locator('#queue-event').selectOption('event-dm');
+    await expect(page.getByTestId('details-missing-notice')).toContainText('1 paid order is missing attendee details.');
+  });
+
+  test('no missing orders shows no notice, and the empty filter explains itself', async ({ adminPage: page }) => {
+    await mockQueue(page, 0);
+    await gotoAdmin(page, '/admin/verifications');
+    await page.locator('#queue-event').selectOption('event-dm');
+    await expect(page.getByText('No matching transactions')).toBeVisible();
+    await expect(page.getByTestId('details-missing-notice')).toHaveCount(0);
+    await page.locator('#queue-status').selectOption('details_missing');
+    await expect(page.getByText('No paid orders are missing details for this event.')).toBeVisible();
+  });
+
+  test('Transactions marks a paid order with missing details', async ({ adminPage: page }) => {
+    const row = {
+      id: 'reg-missing-1',
+      source: 'registration',
+      reference: 'AXN-2026-MISS1',
+      userEmail: '',
+      userName: 'Guest buyer',
+      eventTitle: 'QA Event',
+      eventSlug: 'qa-event',
+      status: 'pending',
+      total: 2050,
+      paymentMethod: 'gcash',
+      detailsMissing: true,
+      createdAt: '2026-12-01T01:03:00.000Z',
+    };
+    await page.route(/\/api\/v1\/admin\/orders(\?.*)?$/, (route) =>
+      route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        body: JSON.stringify({
+          success: true,
+          data: {
+            data: [row],
+            meta: { total: 1, page: 1, limit: 20, totalPages: 1, hasNextPage: false, hasPrevPage: false },
+          },
+        }),
+      }),
+    );
+    await gotoAdmin(page, '/admin/orders?eventId=event-qa&status=pending');
+    await expect(page.getByTestId('orders-details-missing')).toHaveText('Details missing');
   });
 });
