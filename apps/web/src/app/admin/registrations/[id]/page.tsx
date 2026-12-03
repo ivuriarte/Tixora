@@ -482,7 +482,7 @@ export default function AdminRegistrationDetailPage() {
             <p className="text-sm text-gray-600">
               {reg.attendees.find((a) => a.isLead)?.email
                 ? 'Send it to the email on the order. To use a different address (for example a typo in the order), ask Axon support.'
-                : 'This order has no email yet. Use the email the buyer gives you.'}
+                : 'This order has no email yet. Use the email the buyer gives you. If they already have an order for this event, it must be a different email they own (one order per account per event).'}
             </p>
             <form
               className="flex flex-col gap-2 sm:flex-row"

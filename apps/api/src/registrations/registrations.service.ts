@@ -45,6 +45,8 @@ import {
   OWNERSHIP_LINK_STATUSES,
   OWNERSHIP_LINK_TTL_SECONDS,
   OWNERSHIP_LINKS_PER_ORDER_PER_DAY,
+  OWNERSHIP_LINK_ACCOUNT_HAS_ORDER,
+  OWNERSHIP_LINK_ORDER_TAKEN,
   latePaymentWindowOpen,
   readLatePaymentFacts,
 } from './guest-order-recovery';
@@ -1435,6 +1437,7 @@ export class RegistrationsService {
         userId: true,
         status: true,
         referenceNumber: true,
+        eventId: true,
         event: { select: { title: true } },
         attendees: { where: { isLead: true }, select: { email: true }, take: 1 },
       },
@@ -1457,6 +1460,18 @@ export class RegistrationsService {
       (registration.status === 'cancelled' && (await this.latePaymentAllowed(id)));
     if (!statusAllowed) {
       throw new BadRequestException('This order can no longer be linked to an account.');
+    }
+    // Only the account with this email can use the link, and the claim refuses an account that
+    // already has an active order for the event (one order per account per event). Say so now,
+    // before any link is sent or counted, instead of sending a link that cannot work. This tells
+    // the organizer nothing new: they can already see the orders for their own event.
+    const recipientAccount = await this.prisma.user.findUnique({ where: { email }, select: { id: true } });
+    if (recipientAccount && (await this.hasOtherActiveRegistration(recipientAccount.id, registration.eventId, id))) {
+      throw new ConflictException({
+        message:
+          "This email's account already has an order for this event, so the link would not work. Ask the buyer for a different email address they own.",
+        code: OWNERSHIP_LINK_ACCOUNT_HAS_ORDER,
+      });
     }
 
     const sends = await this.redis.incrementWithTtl(`ownership-link-sends:${id}`, 86_400);
@@ -1541,12 +1556,19 @@ export class RegistrationsService {
       return { registrationId: registration.id, referenceNumber: registration.referenceNumber, eventSlug: registration.event.slug };
     }
     if (registration.userId) {
-      throw new ConflictException('This order is already linked to another account. Please contact the organizer.');
+      throw new ConflictException({
+        message: 'This order is already linked to another account. Please contact the organizer.',
+        code: OWNERSHIP_LINK_ORDER_TAKEN,
+      });
     }
+    // The link stays stored: it is not used up, but it cannot work for this account while the
+    // other order is active. The buyer needs a new link sent to a different email they own.
     if (await this.hasOtherActiveRegistration(userId, registration.eventId, registration.id)) {
-      throw new ConflictException(
-        'Your account already has another registration for this event. Please contact the organizer.',
-      );
+      throw new ConflictException({
+        message:
+          "Your account already has an order for this event, so this order can't be added to it. Ask the organizer to send the link to a different email address you own.",
+        code: OWNERSHIP_LINK_ACCOUNT_HAS_ORDER,
+      });
     }
     // Single use: removing the stored link is the claim, so two tabs cannot both use it.
     if ((await this.redis.deleteIfEquals(key, raw)) !== 1) throw notValid();
@@ -1562,7 +1584,10 @@ export class RegistrationsService {
       if (now?.userId === userId) {
         return { registrationId: registration.id, referenceNumber: registration.referenceNumber, eventSlug: registration.event.slug };
       }
-      throw new ConflictException('This order is already linked to another account. Please contact the organizer.');
+      throw new ConflictException({
+        message: 'This order is already linked to another account. Please contact the organizer.',
+        code: OWNERSHIP_LINK_ORDER_TAKEN,
+      });
     }
     await this.redis.del(`ownership-link-current:${registration.id}`);
     return { registrationId: registration.id, referenceNumber: registration.referenceNumber, eventSlug: registration.event.slug };

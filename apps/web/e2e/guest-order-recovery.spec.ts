@@ -102,7 +102,7 @@ async function installApi(
     /** GET /registrations/:id answers 404 until a claim attaches the order. */
     ownedAfterClaim?: boolean;
     /** What POST /registrations/claim-ownership-link answers. */
-    ownershipClaim?: 'ok' | 'mismatch' | 'invalid' | 'taken' | 'error';
+    ownershipClaim?: 'ok' | 'mismatch' | 'invalid' | 'taken' | 'has-order' | 'error';
     /** POST /registrations/claim-guest-orders fails (network or rate limit). */
     claimFails?: boolean;
     /** Holds the guest read back (ms), to prove nothing wrong flashes meanwhile. */
@@ -201,7 +201,12 @@ async function installApi(
         return json(route, { statusCode: 400, message: 'This link was sent to a different email address.', code: 'OWNERSHIP_LINK_EMAIL_MISMATCH' }, 400);
       }
       if (ownershipClaim === 'invalid') return json(route, { statusCode: 404, message: 'This link is no longer valid.' }, 404);
-      if (ownershipClaim === 'taken') return json(route, { statusCode: 409, message: 'This order is already linked to another account.' }, 409);
+      if (ownershipClaim === 'taken') {
+        return json(route, { statusCode: 409, message: 'This order is already linked to another account.', code: 'OWNERSHIP_LINK_ORDER_TAKEN' }, 409);
+      }
+      if (ownershipClaim === 'has-order') {
+        return json(route, { statusCode: 409, message: 'Your account already has an order for this event.', code: 'OWNERSHIP_LINK_ACCOUNT_HAS_ORDER' }, 409);
+      }
       if (ownershipClaim === 'error') return route.abort('connectionreset');
       return json(route, { registrationId: REGISTRATION_ID, referenceNumber: REFERENCE, eventSlug: EVENT_SLUG });
     }
@@ -517,6 +522,16 @@ test.describe('organizer ownership link (/claim-order)', () => {
     await other.goto(`/claim-order#t=${TOKEN}`);
     await expect(other.getByTestId('claim-retry')).toContainText('Your link still works');
     await other.close();
+  });
+
+  test('an account that already has an order for the event is told to ask for a link to another email', async ({ page }) => {
+    await installApi(page, { loggedIn: true, ownershipClaim: 'has-order' });
+    await page.goto(`/claim-order#t=${TOKEN}`);
+    const card = page.getByTestId('claim-has-order');
+    await expect(card).toContainText('already has an order for this event');
+    await expect(card).toContainText('different email address you own');
+    await expect(card).toContainText("Don't pay again");
+    await expect(page.getByTestId('claim-taken')).toHaveCount(0);
   });
 
   test('a used or expired link says so; a link without its secret says it looks incomplete', async ({ page }) => {

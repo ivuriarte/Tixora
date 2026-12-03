@@ -959,6 +959,49 @@ test.describe('A paid order opened in another browser says so instead of showing
     await expect(page.getByRole('button', { name: /Continue as Guest/i })).toBeVisible();
     expectNoBrowserFailures(diagnostics);
   });
+
+  // Dec 2026: an ownership link sent to the email of an account that already had an order for the
+  // event failed with "already on another account". Spec: docs/specs/stuck-order-prevention.md.
+  test('@critical an ownership link for an account that already has an order for the event explains what to do', async ({
+    page,
+    diagnostics,
+  }) => {
+    await page.addInitScript(() => {
+      window.localStorage.setItem('axon_tickets_rt', 'qa-refresh-token');
+      window.localStorage.setItem('axon_tickets_portal', 'customer');
+    });
+    await installCheckoutApi(page, { authenticated: true });
+    const claims: string[] = [];
+    await page.route('**/api/v1/registrations/claim-ownership-link', (route) => {
+      claims.push((route.request().postDataJSON() as { token: string }).token);
+      return json(
+        route,
+        {
+          statusCode: 409,
+          message: "Your account already has an order for this event, so this order can't be added to it.",
+          code: 'OWNERSHIP_LINK_ACCOUNT_HAS_ORDER',
+        },
+        409,
+      );
+    });
+
+    const token = 'B'.repeat(43);
+    await page.goto(`/claim-order#t=${token}`);
+    const card = page.getByTestId('claim-has-order');
+    await expect(card).toContainText('Your account already has an order for this event');
+    await expect(card).toContainText('ada@example.com');
+    await expect(card).toContainText("Don't pay again");
+    await expect(card).toContainText('different email address you own');
+    await expect(card).toContainText("If you don't have another email address, message the organizer");
+    await expect(page.getByTestId('claim-taken')).toHaveCount(0);
+    // Focus moves to the result, and the secret is not kept in this browser (it cannot work here).
+    await expect(page.getByLabel('Order status')).toBeFocused();
+    expect(await page.evaluate(() => window.sessionStorage.getItem('axon_claim_fragment'))).toBeNull();
+    expect(page.url()).not.toContain(token);
+    expect(claims).toEqual([token]);
+    diagnostics.consoleErrors = diagnostics.consoleErrors.filter((message) => !message.includes('409 (Conflict)'));
+    expectNoBrowserFailures(diagnostics);
+  });
 });
 
 async function fillAccountLead(page: Page) {
