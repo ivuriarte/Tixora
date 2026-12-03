@@ -530,6 +530,52 @@ describe('sendOwnershipLink', () => {
     await expect(ended.service.sendOwnershipLink(REG, 'organizer-1', EMAIL)).rejects.toBeInstanceOf(BadRequestException);
   });
 
+  it("refuses, before sending or counting, an email whose account already has an order for this event", async () => {
+    const { service, prisma, email, redis } = makeService();
+    guestOrder(prisma, { eventId: 'event-1' });
+    prisma.user.findUnique.mockResolvedValue({ id: 'user-9' });
+    prisma.registration.findFirst.mockResolvedValue({ id: 'other-order' });
+
+    await expect(service.sendOwnershipLink(REG, 'organizer-1', ' Buyer@Example.com ')).rejects.toMatchObject({
+      status: 409,
+      response: expect.objectContaining({
+        code: 'OWNERSHIP_LINK_ACCOUNT_HAS_ORDER',
+        message: expect.stringContaining('different email address'),
+      }),
+    });
+    expect(prisma.user.findUnique).toHaveBeenCalledWith({ where: { email: EMAIL }, select: { id: true } });
+    expect(prisma.registration.findFirst).toHaveBeenCalledWith({
+      where: {
+        id: { not: REG },
+        userId: 'user-9',
+        eventId: 'event-1',
+        status: { in: ['pending_payment', 'proof_submitted', 'pending_approval', 'verified'] },
+      },
+      select: { id: true },
+    });
+    expect(email.sendOwnershipLinkEmail).not.toHaveBeenCalled();
+    expect(redis.store.has(`ownership-link-sends:${REG}`)).toBe(false);
+    expect([...redis.store.keys()].filter((key) => key.startsWith('ownership-link'))).toEqual([]);
+  });
+
+  it('sends when no account has this email yet (the claim checks again once one exists)', async () => {
+    const { service, prisma, email } = makeService();
+    guestOrder(prisma, { eventId: 'event-1' });
+    prisma.user.findUnique.mockResolvedValue(null);
+    await expect(service.sendOwnershipLink(REG, 'organizer-1', EMAIL)).resolves.toMatchObject({ message: 'Link sent' });
+    expect(prisma.registration.findFirst).not.toHaveBeenCalled();
+    expect(email.sendOwnershipLinkEmail).toHaveBeenCalledTimes(1);
+  });
+
+  it('sends to an existing account that has no other active order for the event', async () => {
+    const { service, prisma, email } = makeService();
+    guestOrder(prisma, { eventId: 'event-1' });
+    prisma.user.findUnique.mockResolvedValue({ id: 'user-9' });
+    prisma.registration.findFirst.mockResolvedValue(null);
+    await expect(service.sendOwnershipLink(REG, 'organizer-1', EMAIL)).resolves.toMatchObject({ message: 'Link sent' });
+    expect(email.sendOwnershipLinkEmail).toHaveBeenCalledTimes(1);
+  });
+
   it('limits links per order per day', async () => {
     const { service, prisma } = makeService();
     guestOrder(prisma);
@@ -618,6 +664,32 @@ describe('claimByOwnershipLink', () => {
       event: { slug: 'sample-event' },
     });
     await expect(ctx.service.claimByOwnershipLink(ctx.token, 'user-1')).rejects.toBeInstanceOf(ConflictException);
+    await expect(ctx.service.claimByOwnershipLink(ctx.token, 'user-1')).rejects.toMatchObject({
+      response: expect.objectContaining({ code: 'OWNERSHIP_LINK_ORDER_TAKEN' }),
+    });
+  });
+
+  it('refuses an account that already has an order for the event, with a code, without using up the link', async () => {
+    const ctx = await linked();
+    ctx.prisma.user.findUnique.mockResolvedValue({ email: EMAIL, isVerified: true });
+    ctx.prisma.registration.findUnique.mockResolvedValue({
+      id: REG,
+      userId: null,
+      eventId: 'event-1',
+      referenceNumber: 'AXN-2026-LINK1',
+      event: { slug: 'sample-event' },
+    });
+    ctx.prisma.registration.findFirst.mockResolvedValue({ id: 'first-order' });
+
+    await expect(ctx.service.claimByOwnershipLink(ctx.token, 'user-1')).rejects.toMatchObject({
+      status: 409,
+      response: expect.objectContaining({
+        code: 'OWNERSHIP_LINK_ACCOUNT_HAS_ORDER',
+        message: expect.stringContaining('different email address'),
+      }),
+    });
+    expect(ctx.prisma.registration.updateMany).not.toHaveBeenCalled();
+    expect(ctx.redis.store.has(`ownership-link:${sha(ctx.token)}`)).toBe(true);
   });
 });
 

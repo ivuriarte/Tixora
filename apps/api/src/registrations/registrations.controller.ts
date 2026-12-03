@@ -13,7 +13,7 @@ import {
   HttpCode,
   HttpStatus,
 } from '@nestjs/common';
-import { ApiTags, ApiOperation, ApiBearerAuth } from '@nestjs/swagger';
+import { ApiTags, ApiOperation, ApiBearerAuth, ApiResponse } from '@nestjs/swagger';
 import { Request } from 'express';
 import { JwtAuthGuard } from '../common/guards/jwt-auth.guard';
 import { CurrentUser } from '../common/decorators/current-user.decorator';
@@ -220,6 +220,11 @@ export class RegistrationsController {
   @HttpCode(HttpStatus.OK)
   @Throttle({ default: { ttl: 60_000, limit: 10 } })
   @ApiOperation({ summary: "Use an organizer's one-time ownership link (the account email must match)" })
+  @ApiResponse({
+    status: 409,
+    description:
+      'code OWNERSHIP_LINK_ACCOUNT_HAS_ORDER: the account already has an active order for the event; code OWNERSHIP_LINK_ORDER_TAKEN: another account owns the order. The link is not used up.',
+  })
   claimOwnershipLink(@Body() dto: ClaimOwnershipLinkDto, @CurrentUser() user: JwtPayload) {
     return this.registrationsService.claimByOwnershipLink(dto.token, user.sub);
   }
