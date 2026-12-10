@@ -56,6 +56,7 @@ export class EmailService implements OnModuleDestroy {
    * Send a raw email with optional attachments.
    * Supports inline CID attachments (set cid to reference from HTML as cid:...).
    * Errors are logged and swallowed so callers never throw.
+   * The subject is logged: never put a login code or an access link in it.
    */
   async send(
     to: string,
@@ -98,16 +99,18 @@ export class EmailService implements OnModuleDestroy {
   /**
    * Send email with retry logic for critical emails (OTP, tickets).
    * Retries up to maxRetries times with exponential backoff.
+   * Log lines carry `label`, never the subject: the login code is part of the subject.
    */
   private async sendWithRetry(
     to: string,
     subject: string,
     html: string,
+    label: string,
     maxRetries = 3,
   ): Promise<boolean> {
     const recipient = this.redactRecipient(to);
     if (!this.transporter) {
-      this.logger.warn({ msg: 'OTP/critical email skipped (SMTP disabled)', recipient, subject });
+      this.logger.warn({ msg: 'OTP/critical email skipped (SMTP disabled)', recipient, email: label });
       return false;
     }
     for (let attempt = 1; attempt <= maxRetries; attempt++) {
@@ -122,7 +125,7 @@ export class EmailService implements OnModuleDestroy {
         this.logger.log({
           msg: 'Email sent successfully',
           recipient,
-          subject,
+          email: label,
           messageId: info.messageId,
           attempt,
         });
@@ -135,7 +138,7 @@ export class EmailService implements OnModuleDestroy {
           this.logger.error({
             msg: 'Failed to send email after all retries',
             recipient,
-            subject,
+            email: label,
             from: this.fromEmail,
             attempts: maxRetries,
             errorMessage: message,
@@ -148,7 +151,7 @@ export class EmailService implements OnModuleDestroy {
         this.logger.warn({
           msg: 'Email send failed, retrying',
           recipient,
-          subject,
+          email: label,
           attempt,
           nextRetryIn: `${delay}ms`,
           errorMessage: message,
@@ -191,6 +194,7 @@ export class EmailService implements OnModuleDestroy {
         <p style="color:#64748b;font-size:13px"><strong>Never share this code with anyone</strong>, including Axon Tickets staff.</p>
         <p style="margin-top:24px;color:#9ca3af;font-size:12px">Axon Tickets · Online Ticketing Platform</p>
       </div>`,
+      'login_code',
       2,
     );
   }
@@ -220,6 +224,7 @@ export class EmailService implements OnModuleDestroy {
     to: string,
     subject: string,
     html: string,
+    label: string,
     timeoutMs: number,
   ): Promise<boolean> {
     let timer: NodeJS.Timeout | undefined;
@@ -227,7 +232,7 @@ export class EmailService implements OnModuleDestroy {
       timer = setTimeout(() => resolve(false), timeoutMs);
     });
     try {
-      return await Promise.race([this.sendWithRetry(to, subject, html, 1), timeout]);
+      return await Promise.race([this.sendWithRetry(to, subject, html, label, 1), timeout]);
     } finally {
       if (timer) clearTimeout(timer);
     }
@@ -262,6 +267,7 @@ export class EmailService implements OnModuleDestroy {
         <p style="color:#64748b;font-size:13px">Anyone with this link can open this reservation, so please don't forward it. Didn't ask for this email? You can ignore it; nothing was charged and the seats are released automatically.</p>
         <p style="margin-top:24px;color:#9ca3af;font-size:12px">Axon Tickets · Online Ticketing Platform</p>
       </div>`,
+      'guest_resume',
       5_000,
     );
   }
@@ -287,6 +293,7 @@ export class EmailService implements OnModuleDestroy {
         <p style="color:#64748b;font-size:13px">Anyone with this link can open this reservation, so please don't forward it.</p>
         <p style="margin-top:24px;color:#9ca3af;font-size:12px">Axon Tickets · Online Ticketing Platform</p>
       </div>`,
+      'guest_hold_reminder',
       5_000,
     );
   }
@@ -1159,6 +1166,7 @@ export class EmailService implements OnModuleDestroy {
         <p style="color:#64748b;font-size:13px">If you don't pay, the seats are released when the hold ends, and we delete your details within 72 hours. Anyone with this link can open this order, so please don't forward it.</p>
         <p style="margin-top:24px;color:#9ca3af;font-size:12px">Axon Tickets · Online Ticketing Platform</p>
       </div>`,
+      'guest_details_saved',
       5_000,
     );
   }
@@ -1188,6 +1196,7 @@ export class EmailService implements OnModuleDestroy {
         <p style="color:#64748b;font-size:13px">The link works once and expires in ${input.expiresInHours} hours. If you weren't expecting this email, you can ignore it; nothing changes.</p>
         <p style="margin-top:24px;color:#9ca3af;font-size:12px">Axon Tickets · Online Ticketing Platform</p>
       </div>`,
+      'ownership_link',
     );
   }
 
@@ -1214,6 +1223,7 @@ export class EmailService implements OnModuleDestroy {
         <p style="margin:26px 0"><a href="${actionUrl}" style="background:#7c3aed;color:#fff;text-decoration:none;padding:12px 18px;border-radius:8px;font-weight:700">${actionLabel}</a></p>
         <p style="font-size:12px;color:#6b7280">If you were not expecting this invitation, you can ignore this email.</p>
       </div>`,
+      'team_invite',
     );
   }
 
@@ -1244,6 +1254,7 @@ export class EmailService implements OnModuleDestroy {
         <p style="margin:26px 0"><a href="${workspaceUrl}" style="background:#7c3aed;color:#fff;text-decoration:none;padding:12px 18px;border-radius:8px;font-weight:700">Open My Tasks</a></p>
         <p style="font-size:12px;color:#6b7280">This digest uses your current verified Axon account email. Completed and not-applicable tasks are excluded.</p>
       </div>`,
+      'workspace_due_digest',
     );
   }
 
@@ -1274,6 +1285,7 @@ export class EmailService implements OnModuleDestroy {
         <p style="margin:26px 0"><a href="${taskUrl}" style="background:#7c3aed;color:#fff;text-decoration:none;padding:12px 18px;border-radius:8px;font-weight:700">Open task</a></p>
         <p style="font-size:12px;color:#6b7280">You will receive due-date reminders at this verified Axon account email while the task remains active.</p>
       </div>`,
+      'task_assignment',
     );
   }
 }
